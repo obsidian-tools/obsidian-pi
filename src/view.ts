@@ -1,8 +1,11 @@
-import { App, Component, ItemView, MarkdownRenderer, Modal, Notice, Setting, SuggestModal, WorkspaceLeaf, setIcon } from "obsidian";
+import { App, Component, ItemView, Keymap, MarkdownRenderer, Modal, Notice, Setting, SuggestModal, WorkspaceLeaf, setIcon } from "obsidian";
+import { createPromptEditor, createTextareaInput, type PromptEditorOptions, type PromptInput } from "./editor";
+import { renderWithLinks, resolveLinks } from "./links";
 import type PiAgentPlugin from "./main";
 import type { PiEvent, PiModel, PiState } from "./rpc";
+import { VIEW_TYPE_PI, type WorkspaceContext, describeContext, formatContext, selectionKey, selectionKeyFromBlock, splitContext } from "./context";
 
-export const VIEW_TYPE_PI = "pi-agent-view";
+export { VIEW_TYPE_PI };
 
 const RESULT_LIMIT = 6000;
 
@@ -36,6 +39,13 @@ function argSummary(args: Record<string, any> | undefined): string {
 	return typeof first === "string" ? first : "";
 }
 
+/** Pi extensions style terminal output with ANSI escapes; drop them for the DOM. */
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+function stripAnsi(s: string): string {
+	return s.replace(ANSI_RE, "");
+}
+
 function truncate(s: string, n = RESULT_LIMIT): string {
 	return s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more chars)` : s;
 }
@@ -44,16 +54,26 @@ export class PiView extends ItemView {
 	private plugin: PiAgentPlugin;
 	private messagesEl!: HTMLElement;
 	private statusEl!: HTMLElement;
-	private inputEl!: HTMLTextAreaElement;
-	private sendBtn!: HTMLButtonElement;
+	private input!: PromptInput;
 	private stopBtn!: HTMLButtonElement;
 	private modelBtn!: HTMLButtonElement;
+	private contextEl!: HTMLElement;
+	/** True until the current thread has a user message. */
+	private threadEmpty = false;
+	/** User dismissed the context chip for the next message. */
+	private skipContext = false;
+	/** The highlight most recently sent (or dismissed) in this thread. */
+	private lastSentSelection: string | null = null;
 
 	private state: PiState = { isStreaming: false };
 	private blocks = new Map<number, Block>();
 	private currentAssistant: HTMLElement | null = null;
 	private tools = new Map<string, ToolEl>();
 	private renderQueued = false;
+	/** Follow new output while the user is at the bottom of the conversation. */
+	private pinned = true;
+	private lastScrollTop = 0;
+	private scrollQueued = false;
 	private extStatus = new Map<string, string>();
 	private transient = "";
 	private unsubs: Array<() => void> = [];
@@ -90,27 +110,43 @@ export class PiView extends ItemView {
 		restartBtn.onclick = () => this.restart();
 
 		this.messagesEl = root.createDiv("pi-messages");
-		this.statusEl = root.createDiv("pi-status");
+		this.registerDomEvent(this.messagesEl, "scroll", () => this.onScroll());
+		this.registerLinkHandlers(this.messagesEl);
+		// Markdown renders asynchronously and tool output arrives in pieces, so
+		// follow any content change rather than only the places we append.
+		const mo = new MutationObserver(() => this.followOutput());
+		mo.observe(this.messagesEl, { childList: true, subtree: true, characterData: true });
+		this.register(() => mo.disconnect());
+		const sizeObserver = new ResizeObserver(() => this.followOutput());
+		sizeObserver.observe(this.messagesEl);
+		this.register(() => sizeObserver.disconnect());
 
 		const composer = root.createDiv("pi-composer");
-		this.inputEl = composer.createEl("textarea", {
-			cls: "pi-input",
-			attr: { placeholder: "Ask Pi…  (Enter to send, Shift+Enter for newline)", rows: "3" },
-		});
-		this.inputEl.addEventListener("keydown", (e) => {
-			if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-				e.preventDefault();
-				this.submit();
-			} else if (e.key === "Escape" && this.state.isStreaming) {
-				e.preventDefault();
-				this.abort();
-			}
-		});
-		const buttons = composer.createDiv("pi-buttons");
-		this.stopBtn = buttons.createEl("button", { text: "Stop", cls: "mod-warning" });
+		this.contextEl = composer.createDiv("pi-context");
+		// Obsidian's own markdown editor: `[[` links, `@` mentions (via the Mentions plugin), live preview and
+		// editor hotkeys. Enter sends; Shift+Enter adds a newline.
+		const inputOpts: PromptEditorOptions = {
+			placeholder: `Ask Pi…  [[ to link a note${mentionsEnabled(this.app) ? ", @ to mention" : ""}`,
+			onSubmit: () => {
+				void this.submit();
+				return true;
+			},
+			onEscape: () => {
+				if (!this.state.isStreaming) return false;
+				void this.abort();
+				return true;
+			},
+		};
+		try {
+			this.input = this.addChild(createPromptEditor(this.app, composer, inputOpts));
+		} catch (err) {
+			console.error("Pi: couldn't embed Obsidian's editor; using a plain textarea", err);
+			this.input = createTextareaInput(composer, inputOpts);
+		}
+		const footer = composer.createDiv("pi-footer");
+		this.statusEl = footer.createDiv("pi-status");
+		this.stopBtn = footer.createEl("button", { text: "Stop", cls: "mod-warning" });
 		this.stopBtn.onclick = () => this.abort();
-		this.sendBtn = buttons.createEl("button", { text: "Send", cls: "mod-cta" });
-		this.sendBtn.onclick = () => this.submit();
 
 		this.unsubs.push(
 			this.plugin.rpc.onEvent((e) => this.handleEvent(e)),
@@ -119,7 +155,75 @@ export class PiView extends ItemView {
 				this.appendNotice(msg, "error");
 			}),
 		);
+
+		// Obsidian's floating status bar overlaps the bottom of the right sidebar;
+		// reserve room so it doesn't cover the composer buttons.
+		this.registerEvent(this.app.workspace.on("resize", () => this.updateBottomInset()));
+		const ro = new ResizeObserver(() => this.updateBottomInset());
+		ro.observe(this.contentEl);
+		const statusBar = document.body.querySelector(".status-bar");
+		if (statusBar) ro.observe(statusBar);
+		this.register(() => ro.disconnect());
+		this.updateBottomInset();
+
+		this.unsubs.push(this.plugin.context.onChange(() => this.updateContextChip()));
+		this.registerEvent(this.app.workspace.on("pi-agent:settings-changed" as any, () => this.updateContextChip()));
+
 		await this.connect();
+	}
+
+	/**
+	 * Context to attach to the next message: the full pane context for a new
+	 * thread (or every message, if configured), and afterwards only when the
+	 * user has highlighted something not yet sent in this thread.
+	 */
+	private pendingContext(): WorkspaceContext | null {
+		const mode = this.plugin.settings.contextMode;
+		if (mode === "off") return null;
+		const ctx = this.plugin.context.get();
+		if (!ctx) return null;
+		if (mode === "every-message" || this.threadEmpty) return ctx;
+		const key = selectionKey(ctx);
+		return key && key !== this.lastSentSelection ? ctx : null;
+	}
+
+	private setThreadEmpty(empty: boolean) {
+		this.threadEmpty = empty;
+		if (empty) this.lastSentSelection = null;
+		this.skipContext = false;
+		this.updateContextChip();
+	}
+
+	private updateContextChip() {
+		const el = this.contextEl;
+		if (!el) return;
+		el.empty();
+		const ctx = this.pendingContext();
+		el.toggleClass("is-hidden", !ctx);
+		if (!ctx) return;
+		el.toggleClass("is-skipped", this.skipContext);
+		const icon = el.createSpan("pi-context-icon");
+		setIcon(icon, ctx.selection ? "text-select" : "file-text");
+		el.createSpan({ cls: "pi-context-label", text: describeContext(ctx) });
+		el.setAttr("aria-label", this.skipContext ? "Context won't be sent — click to include" : "Sent as context — click to exclude");
+		const toggle = el.createSpan("pi-context-toggle");
+		setIcon(toggle, this.skipContext ? "plus" : "x");
+		el.onclick = () => {
+			this.skipContext = !this.skipContext;
+			this.updateContextChip();
+		};
+	}
+
+	private updateBottomInset() {
+		const sb = document.body.querySelector<HTMLElement>(".status-bar");
+		let inset = 0;
+		if (sb && sb.offsetParent !== null) {
+			const a = sb.getBoundingClientRect();
+			const b = this.contentEl.getBoundingClientRect();
+			const overlapsX = a.left < b.right && a.right > b.left;
+			if (overlapsX && a.top < b.bottom && a.bottom > b.top) inset = b.bottom - a.top;
+		}
+		this.contentEl.style.setProperty("--pi-bottom-inset", `${Math.max(0, Math.ceil(inset))}px`);
 	}
 
 	async onClose() {
@@ -137,8 +241,10 @@ export class PiView extends ItemView {
 			const { messages } = await this.plugin.rpc.send<{ messages: any[] }>("get_messages");
 			this.messagesEl.empty();
 			this.tools.clear();
+			this.lastSentSelection = null;
 			for (const m of messages) this.renderMessage(m);
 			if (!messages.length) this.renderEmpty();
+			this.setThreadEmpty(!messages.some((m) => m.role === "user"));
 			this.scrollToBottom(true);
 		} catch (err) {
 			this.appendNotice((err as Error).message, "error");
@@ -168,8 +274,9 @@ export class PiView extends ItemView {
 			this.messagesEl.empty();
 			this.tools.clear();
 			this.renderEmpty();
+			this.setThreadEmpty(true);
 			await this.refreshState();
-			this.inputEl.focus();
+			this.input.focus();
 		} catch (err) {
 			new Notice(`Pi: ${(err as Error).message}`);
 		}
@@ -192,10 +299,26 @@ export class PiView extends ItemView {
 		}
 	}
 
+	/** Focus the prompt input. */
+	focusInput() {
+		this.input?.focus();
+	}
+
 	private async submit() {
-		const message = this.inputEl.value.trim();
-		if (!message) return;
-		this.inputEl.value = "";
+		const typed = this.input.value.trim();
+		if (!typed) return;
+		this.input.value = "";
+		const pending = this.pendingContext();
+		const ctx = this.skipContext ? null : pending;
+		// A dismissed highlight counts as handled too, so it doesn't come back.
+		const key = pending && selectionKey(pending);
+		if (key) this.lastSentSelection = key;
+		this.skipContext = false;
+		this.updateContextChip();
+		// Tell Pi which files the user's [[links]] point to; it can't resolve them itself.
+		const links = resolveLinks(this.app, typed);
+		const message = ctx || links.length ? `${formatContext(ctx, links)}\n\n${typed}` : typed;
+		this.scrollToBottom(true);
 		try {
 			await this.plugin.ensureRunning();
 			const payload: Record<string, unknown> = { message };
@@ -204,7 +327,7 @@ export class PiView extends ItemView {
 			const res = await this.plugin.rpc.send<{ disposition: string }>("prompt", payload);
 			if (res?.disposition === "queued") this.flash("Queued — Pi will pick it up after the current step.");
 		} catch (err) {
-			this.inputEl.value = message;
+			this.input.value = typed;
 			this.appendNotice((err as Error).message, "error");
 		}
 	}
@@ -345,15 +468,15 @@ export class PiView extends ItemView {
 		const rpc = this.plugin.rpc;
 		switch (req.method) {
 			case "notify":
-				new Notice(`Pi: ${req.message}`);
+				new Notice(`Pi: ${stripAnsi(String(req.message ?? ""))}`);
 				return;
 			case "setStatus":
-				if (req.statusText) this.extStatus.set(req.statusKey, req.statusText);
+				if (req.statusText) this.extStatus.set(req.statusKey, stripAnsi(String(req.statusText)));
 				else this.extStatus.delete(req.statusKey);
 				this.updateStatus();
 				return;
 			case "set_editor_text":
-				if (typeof req.text === "string") this.inputEl.value = req.text;
+				if (typeof req.text === "string") this.input.value = req.text;
 				return;
 			case "select": {
 				const value = await new SelectModal(this.app, req.title, req.options ?? []).ask();
@@ -376,6 +499,28 @@ export class PiView extends ItemView {
 
 	// ---- rendering -------------------------------------------------------
 
+	/**
+	 * Make [[links]] in messages behave like they do in notes: click to open
+	 * (Mod-click for a new tab) and hover for a preview. Pi's replies are rendered
+	 * markdown, so this covers links it writes too.
+	 */
+	private registerLinkHandlers(el: HTMLElement) {
+		const linkAt = (e: MouseEvent) => (e.target instanceof HTMLElement ? e.target.closest<HTMLAnchorElement>("a.internal-link") : null);
+		this.registerDomEvent(el, "click", (e) => {
+			const a = linkAt(e);
+			const href = a?.getAttr("data-href") ?? a?.getAttr("href");
+			if (!href) return;
+			e.preventDefault();
+			void this.app.workspace.openLinkText(href, "", Keymap.isModEvent(e));
+		});
+		this.registerDomEvent(el, "mouseover", (e) => {
+			const a = linkAt(e);
+			const href = a?.getAttr("data-href") ?? a?.getAttr("href");
+			if (!a || !href) return;
+			this.app.workspace.trigger("hover-link", { event: e, source: VIEW_TYPE_PI, hoverParent: this, targetEl: a, linktext: href });
+		});
+	}
+
 	private renderEmpty() {
 		const el = this.messagesEl.createDiv("pi-empty");
 		el.setText(`Pi is running in ${this.plugin.vaultPath()}. Ask it anything about your notes.`);
@@ -386,8 +531,19 @@ export class PiView extends ItemView {
 		this.messagesEl.querySelector(".pi-empty")?.remove();
 		switch (m.role) {
 			case "user": {
+				const { context, body } = splitContext(textOf(m.content));
 				const el = this.messagesEl.createDiv("pi-msg pi-user");
-				el.setText(textOf(m.content));
+				if (context) {
+					const details = el.createEl("details", { cls: "pi-user-context" });
+					const pane = /^Active pane: (.*)$/m.exec(context)?.[1];
+					const label = pane ? (pane.replace(/ \(.*\)$/, "").split("/").pop() ?? pane) : "linked notes";
+					details.createEl("summary", { text: context.includes("Selected text") ? `${label} + selection` : label });
+					details.createEl("pre", { text: context });
+					const key = selectionKeyFromBlock(context);
+					if (key) this.lastSentSelection = key;
+				}
+				renderWithLinks(el.createDiv(), body);
+				if (this.threadEmpty) this.setThreadEmpty(false);
 				break;
 			}
 			case "assistant":
@@ -492,14 +648,13 @@ export class PiView extends ItemView {
 
 	private appendNotice(text: string, kind: "info" | "error") {
 		this.messagesEl.querySelector(".pi-empty")?.remove();
-		this.messagesEl.createDiv({ cls: `pi-notice pi-notice-${kind}`, text });
+		this.messagesEl.createDiv({ cls: `pi-notice pi-notice-${kind}`, text: stripAnsi(text) });
 		this.scrollToBottom();
 	}
 
 	private setStreaming(on: boolean) {
 		this.state.isStreaming = on;
 		this.contentEl.toggleClass("is-streaming", on);
-		this.sendBtn?.setText(on ? "Steer" : "Send");
 		this.updateStatus();
 	}
 
@@ -518,10 +673,28 @@ export class PiView extends ItemView {
 		this.statusEl.toggleClass("is-empty", parts.length === 0);
 	}
 
-	private scrollToBottom(force = false) {
+	private onScroll() {
 		const el = this.messagesEl;
-		const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-		if (force || nearBottom) el.scrollTop = el.scrollHeight;
+		const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+		// Back at the bottom: pin again. Moving up (and not merely clamped by
+		// content shrinking during a re-render): stop following.
+		if (distance <= 4) this.pinned = true;
+		else if (el.scrollTop < this.lastScrollTop) this.pinned = false;
+		this.lastScrollTop = el.scrollTop;
+	}
+
+	private followOutput() {
+		if (!this.pinned || this.scrollQueued) return;
+		this.scrollQueued = true;
+		window.requestAnimationFrame(() => {
+			this.scrollQueued = false;
+			if (this.pinned) this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+		});
+	}
+
+	private scrollToBottom(force = false) {
+		if (force) this.pinned = true;
+		this.followOutput();
 	}
 }
 
@@ -638,4 +811,11 @@ class InputModal extends Modal {
 	onClose() {
 		this.resolve(this.result);
 	}
+}
+
+/** Whether the Mentions plugin (which adds `@` to every editor, including ours) is enabled. */
+function mentionsEnabled(app: App): boolean {
+	// SAFETY: `plugins` is internal; optional-chained, so a missing field just drops the hint.
+	const plugins = (app as unknown as { plugins?: { enabledPlugins?: Set<string> } }).plugins;
+	return plugins?.enabledPlugins?.has("mentions") ?? false;
 }

@@ -1,4 +1,6 @@
 import { App, FileSystemAdapter, Plugin, PluginSettingTab, Setting } from "obsidian";
+import { ContextTracker, inactiveSelection } from "./context";
+import { PiHistoryBridge } from "./history";
 import { PiRpc, type PiRpcOptions } from "./rpc";
 import { PiView, VIEW_TYPE_PI } from "./view";
 
@@ -6,12 +8,14 @@ interface PiAgentSettings {
 	binaryPath: string;
 	extraArgs: string;
 	continueSession: boolean;
+	contextMode: "new-thread" | "every-message" | "off";
 }
 
 const DEFAULT_SETTINGS: PiAgentSettings = {
 	binaryPath: "",
 	extraArgs: "",
 	continueSession: true,
+	contextMode: "new-thread",
 };
 
 /** Split a CLI string on whitespace, honoring simple single/double quotes. */
@@ -26,14 +30,29 @@ function splitArgs(s: string): string[] {
 export default class PiAgentPlugin extends Plugin {
 	declare settings: PiAgentSettings;
 	rpc!: PiRpc;
+	context!: ContextTracker;
 
 	async onload() {
 		await this.loadSettings();
 		this.rpc = new PiRpc(this.rpcOptions());
+		// Record Pi's edits in Automerge History (if installed) under Pi's own author.
+		const history = new PiHistoryBridge(this.app, () => this.vaultPath());
+		this.rpc.onEvent((e) => history.handle(e));
+		this.rpc.onExit(() => history.endAll());
+		this.context = this.addChild(new ContextTracker(this.app));
+		this.registerEditorExtension(inactiveSelection);
 
 		this.registerView(VIEW_TYPE_PI, (leaf) => new PiView(leaf, this));
+		// Hovering a [[link]] in the panel shows Obsidian's page preview (with Mod, like the editor).
+		this.registerHoverLinkSource(VIEW_TYPE_PI, { display: "Pi agent", defaultMod: true });
 		this.addRibbonIcon("bot", "Open Pi agent", () => this.activateView());
 		this.addCommand({ id: "open", name: "Open agent panel", callback: () => this.activateView() });
+		this.addCommand({
+			id: "toggle-focus",
+			name: "Focus agent input (or return to note)",
+			hotkeys: [{ modifiers: ["Mod", "Shift"], key: "l" }],
+			callback: () => this.toggleFocus(),
+		});
 		this.addSettingTab(new PiSettingTab(this.app, this));
 
 		// Make sure the panel lives in the right sidebar without stealing focus.
@@ -80,7 +99,21 @@ export default class PiAgentPlugin extends Plugin {
 			await leaf.setViewState({ type: VIEW_TYPE_PI, active: true });
 		}
 		await workspace.revealLeaf(leaf);
-		(leaf.view.containerEl.querySelector(".pi-input") as HTMLTextAreaElement | null)?.focus();
+		const view = leaf.view instanceof PiView ? leaf.view : null;
+		// The sidebar may still be expanding; focus once it's laid out.
+		view?.focusInput();
+		requestAnimationFrame(() => view?.focusInput());
+	}
+
+	/** Jump to the Pi input; if already there, jump back to the note you came from. */
+	async toggleFocus() {
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active.closest(`.workspace-leaf-content[data-type="${VIEW_TYPE_PI}"]`)) {
+			const leaf = this.context.currentLeaf();
+			if (leaf) this.app.workspace.setActiveLeaf(leaf, { focus: true });
+			return;
+		}
+		await this.activateView();
 	}
 
 	async loadSettings() {
@@ -130,6 +163,20 @@ class PiSettingTab extends PluginSettingTab {
 					s.continueSession = v;
 					await this.plugin.saveSettings();
 				}),
+			);
+
+		new Setting(containerEl)
+			.setName("Workspace context")
+			.setDesc("Attach the active pane and any highlighted text to your message.")
+			.addDropdown((d) =>
+				d
+					.addOptions({ "new-thread": "First message of a thread", "every-message": "Every message", off: "Off" })
+					.setValue(s.contextMode)
+					.onChange(async (v) => {
+						s.contextMode = v as PiAgentSettings["contextMode"];
+						await this.plugin.saveSettings();
+						this.plugin.app.workspace.trigger("pi-agent:settings-changed");
+					}),
 			);
 
 		new Setting(containerEl)
