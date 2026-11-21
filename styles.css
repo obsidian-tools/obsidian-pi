@@ -73,10 +73,10 @@
 }
 .pi-tool.is-running summary::before { background: var(--color-yellow); animation: pi-pulse 1s infinite; }
 .pi-tool.is-error summary::before { background: var(--color-red); }
-.pi-tool-name { font-family: var(--font-monospace); color: var(--text-normal); }
+.pi-tool-name { font-family: var(--font-monospace); color: var(--text-normal); flex-shrink: 0; white-space: nowrap; }
 .pi-tool-arg {
   font-family: var(--font-monospace);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1;
 }
 .pi-tool pre {
   font-size: var(--font-ui-smaller);
@@ -90,23 +90,81 @@
 .pi-inline-aborted { color: var(--text-muted); font-size: var(--font-ui-small); }
 .pi-notice-info { color: var(--text-muted); font-size: var(--font-ui-smaller); white-space: pre-wrap; font-family: var(--font-monospace); }
 
+.pi-footer { display: flex; align-items: center; gap: 6px; min-height: 1.4em; }
 .pi-status {
-  padding: 2px 12px;
+  flex: 1;
+  min-width: 0;
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
-  min-height: 1.4em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.pi-status.is-empty { visibility: hidden; }
 .pi-composer {
   border-top: 1px solid var(--background-modifier-border);
-  padding: 8px;
+  padding: 8px 8px calc(8px + var(--pi-bottom-inset, 0px));
   display: flex;
   flex-direction: column;
   gap: 6px;
+  position: relative;
 }
-.pi-input { width: 100%; resize: vertical; min-height: 4em; font-size: var(--font-ui-medium); }
-.pi-buttons { display: flex; justify-content: flex-end; gap: 6px; }
-.pi-agent:not(.is-streaming) .pi-buttons .mod-warning { display: none; }
+/* The prompt input is Obsidian's markdown editor (see src/editor.ts). */
+.pi-input {
+  width: 100%;
+  min-height: 4.5em;
+  max-height: 40vh;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--input-radius, var(--radius-s));
+  background: var(--background-primary);
+  font-size: var(--font-ui-medium);
+  overflow: hidden;
+}
+.pi-input:focus-within {
+  border-color: var(--background-modifier-border-focus);
+  box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
+}
+.pi-input.markdown-source-view .cm-editor { min-height: 4.5em; max-height: 40vh; }
+.pi-input.markdown-source-view .cm-scroller { padding: 6px 8px; overflow-y: auto; }
+.pi-input.markdown-source-view .cm-sizer {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+}
+.pi-input.markdown-source-view .cm-contentContainer { padding: 0; }
+.pi-input .cm-content { padding: 0; min-height: 0; }
+.pi-input .cm-line { padding: 0; }
+.pi-input .cm-placeholder { color: var(--text-faint); }
+/* Fallback textarea, if the editor couldn't be embedded. */
+.pi-input-plain { resize: vertical; padding: 6px 8px; }
+.pi-agent:not(.is-streaming) .pi-footer .mod-warning { display: none; }
 .pi-muted { color: var(--text-muted); }
 .pi-modal-input { width: 100%; }
 @keyframes pi-pulse { 50% { opacity: 0.3; } }
+
+.pi-context {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: var(--radius-s);
+  background: var(--background-modifier-hover);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.pi-context.is-hidden { display: none; }
+.pi-context.is-skipped .pi-context-label { text-decoration: line-through; opacity: 0.6; }
+.pi-context-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pi-context-icon, .pi-context-toggle { display: inline-flex; flex-shrink: 0; }
+.pi-context svg { width: 12px; height: 12px; }
+.pi-context-toggle { opacity: 0.6; }
+.pi-context:hover .pi-context-toggle { opacity: 1; }
+.pi-user-context summary { font-size: var(--font-ui-smaller); color: var(--text-muted); cursor: pointer; }
+.pi-user-context pre { font-size: var(--font-ui-smaller); white-space: pre-wrap; max-height: 200px; overflow: auto; }
+
+/* Keep the note's selection visible while typing in the Pi input. */
+.pi-inactive-selection { background-color: var(--text-selection); }
+::highlight(pi-selection) { background-color: var(--text-selection); }
