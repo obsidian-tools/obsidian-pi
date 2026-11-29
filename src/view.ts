@@ -1,8 +1,10 @@
-import { App, Component, ItemView, Keymap, MarkdownRenderer, Modal, Notice, Setting, SuggestModal, WorkspaceLeaf, setIcon } from "obsidian";
+import { App, Component, ItemView, Keymap, MarkdownRenderer, Notice, SuggestModal, WorkspaceLeaf, setIcon } from "obsidian";
 import { createPromptEditor, createTextareaInput, type PromptEditorOptions, type PromptInput } from "./editor";
 import { renderWithLinks, resolveLinks } from "./links";
 import type PiAgentPlugin from "./main";
-import type { PiEvent, PiModel, PiState } from "./rpc";
+import { needsAttention, signIn, summarize } from "./mcp";
+import { OBSIDIAN_USER_ENTRY, type HostState, type McpStatus, type ObsidianUserData, type Snapshot, type WireEntry, type WireLive, type WireModel } from "./protocol";
+import type { PiEvent } from "./rpc";
 import { VIEW_TYPE_PI, type WorkspaceContext, describeContext, formatContext, selectionKey, selectionKeyFromBlock, splitContext } from "./context";
 
 export { VIEW_TYPE_PI };
@@ -39,12 +41,31 @@ function argSummary(args: Record<string, any> | undefined): string {
 	return typeof first === "string" ? first : "";
 }
 
-/** Pi extensions style terminal output with ANSI escapes; drop them for the DOM. */
+/** Tool output (bash) can carry ANSI escapes; drop them for the DOM. */
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 function stripAnsi(s: string): string {
 	return s.replace(ANSI_RE, "");
 }
+
+function isUserEntry(e: WireEntry): boolean {
+	return e.kind === OBSIDIAN_USER_ENTRY || e.kind === "pi.user";
+}
+
+const FAILURE_TEXT: Record<string, string> = {
+	model_error: "The model request failed.",
+	no_model: "No model is configured, or it isn't available. Pick one above.",
+	interrupted: "The run was interrupted too many times.",
+	restart_limit: "The run kept crashing and was stopped.",
+	turn_limit: "The run reached its turn limit.",
+	faulted: "The run failed.",
+	orphaned: "The run couldn't continue.",
+	reset: "The run ended when the context was reset.",
+	nothing_to_answer: "Nothing to answer.",
+};
+
+/** Failures a continue can pick up from. */
+const RETRYABLE = new Set(["model_error", "interrupted", "restart_limit", "turn_limit", "faulted"]);
 
 function truncate(s: string, n = RESULT_LIMIT): string {
 	return s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more chars)` : s;
@@ -57,6 +78,10 @@ export class PiView extends ItemView {
 	private input!: PromptInput;
 	private stopBtn!: HTMLButtonElement;
 	private modelBtn!: HTMLButtonElement;
+	private thinkingBtn!: HTMLButtonElement;
+	private mcpBtn!: HTMLButtonElement;
+	/** MCP servers whose sign-in prompt was shown, so it's shown once. */
+	private promptedSignIn = new Set<string>();
 	private contextEl!: HTMLElement;
 	/** True until the current thread has a user message. */
 	private threadEmpty = false;
@@ -65,16 +90,21 @@ export class PiView extends ItemView {
 	/** The highlight most recently sent (or dismissed) in this thread. */
 	private lastSentSelection: string | null = null;
 
-	private state: PiState = { isStreaming: false };
+	private state: Partial<HostState> & { isStreaming: boolean } = { isStreaming: false };
 	private blocks = new Map<number, Block>();
+	/** The streamed answer being generated, until its entry replaces it. */
 	private currentAssistant: HTMLElement | null = null;
+	private partialAttempt = 0;
+	/** The run failure already shown, so it isn't shown again on every update. */
+	private shownFailure: number | null = null;
+	/** Status derived from the live state: retries, compaction. */
+	private liveStatus = "";
 	private tools = new Map<string, ToolEl>();
 	private renderQueued = false;
 	/** Follow new output while the user is at the bottom of the conversation. */
 	private pinned = true;
 	private lastScrollTop = 0;
 	private scrollQueued = false;
-	private extStatus = new Map<string, string>();
 	private transient = "";
 	private unsubs: Array<() => void> = [];
 
@@ -101,11 +131,16 @@ export class PiView extends ItemView {
 		const header = root.createDiv("pi-header");
 		this.modelBtn = header.createEl("button", { cls: "pi-model clickable-icon", text: "…" });
 		this.modelBtn.onclick = () => this.pickModel();
+		this.thinkingBtn = header.createEl("button", { cls: "pi-thinking-level clickable-icon", attr: { "aria-label": "Thinking level" } });
+		this.thinkingBtn.onclick = () => this.pickThinking();
 		header.createDiv("pi-spacer");
+		this.mcpBtn = header.createEl("button", { cls: "pi-mcp-button clickable-icon is-hidden" });
+		setIcon(this.mcpBtn, "plug");
+		this.mcpBtn.onclick = () => this.plugin.openMcpServers();
 		const newBtn = header.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "New session" } });
 		setIcon(newBtn, "square-pen");
 		newBtn.onclick = () => this.newSession();
-		const restartBtn = header.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Restart pi" } });
+		const restartBtn = header.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Restart Pi" } });
 		setIcon(restartBtn, "rotate-ccw");
 		restartBtn.onclick = () => this.restart();
 
@@ -237,26 +272,44 @@ export class PiView extends ItemView {
 		this.updateStatus();
 		try {
 			await this.plugin.ensureRunning();
-			await this.refreshState();
-			const { messages } = await this.plugin.rpc.send<{ messages: any[] }>("get_messages");
-			this.messagesEl.empty();
-			this.tools.clear();
-			this.lastSentSelection = null;
-			for (const m of messages) this.renderMessage(m);
-			if (!messages.length) this.renderEmpty();
-			this.setThreadEmpty(!messages.some((m) => m.role === "user"));
-			this.scrollToBottom(true);
+			this.renderSnapshot(await this.plugin.rpc.send<Snapshot>({ type: "get_snapshot" }));
+			this.applyMcp(await this.plugin.rpc.send<McpStatus>({ type: "get_mcp" }));
 		} catch (err) {
 			this.appendNotice((err as Error).message, "error");
 		}
 	}
 
-	private async refreshState() {
-		this.state = await this.plugin.rpc.send<PiState>("get_state");
-		this.setStreaming(this.state.isStreaming);
-		const m = this.state.model;
+	private renderSnapshot(snap: Snapshot) {
+		this.discardPartial();
+		for (const b of this.blocks.values()) if (b.kind === "text") b.comp?.unload();
+		this.blocks.clear();
+		this.messagesEl.empty();
+		this.tools.clear();
+		this.lastSentSelection = null;
+		this.threadEmpty = true;
+		if (snap.truncated) this.messagesEl.createDiv({ cls: "pi-notice pi-notice-info", text: "Earlier messages aren't shown." });
+		for (const e of snap.entries) this.renderEntry(e);
+		if (!snap.entries.some(isUserEntry)) this.renderEmpty();
+		// A failure from before this snapshot is shown once, with a way to retry.
+		this.shownFailure = null;
+		this.applyLive(snap.live);
+		this.applyState(snap.state);
+		this.setThreadEmpty(!snap.entries.some(isUserEntry));
+		this.scrollToBottom(true);
+	}
+
+	private applyState(state: HostState) {
+		this.state = { ...state };
+		this.setStreaming(state.isStreaming);
+		const m = state.model;
 		this.modelBtn.setText(m ? m.name || m.id : "No model");
 		this.modelBtn.setAttr("aria-label", m ? `${m.provider}/${m.id} — click to change` : "Pick a model");
+		this.thinkingBtn.setText(state.thinkingLevel ?? "");
+		this.thinkingBtn.toggleClass("is-hidden", !m?.reasoning);
+	}
+
+	private async refreshState() {
+		this.applyState(await this.plugin.rpc.send<HostState>({ type: "get_state" }));
 	}
 
 	private async restart() {
@@ -270,12 +323,8 @@ export class PiView extends ItemView {
 	private async newSession() {
 		try {
 			await this.plugin.ensureRunning();
-			await this.plugin.rpc.send("new_session");
-			this.messagesEl.empty();
-			this.tools.clear();
-			this.renderEmpty();
-			this.setThreadEmpty(true);
-			await this.refreshState();
+			// The host answers with a snapshot of the new conversation.
+			await this.plugin.rpc.send({ type: "new_session" });
 			this.input.focus();
 		} catch (err) {
 			new Notice(`Pi: ${(err as Error).message}`);
@@ -285,10 +334,10 @@ export class PiView extends ItemView {
 	private async pickModel() {
 		try {
 			await this.plugin.ensureRunning();
-			const { models } = await this.plugin.rpc.send<{ models: PiModel[] }>("get_available_models");
+			const models = await this.plugin.rpc.send<WireModel[]>({ type: "get_models" });
 			new ModelModal(this.app, models, async (m) => {
 				try {
-					await this.plugin.rpc.send("set_model", { provider: m.provider, modelId: m.id });
+					await this.plugin.rpc.send({ type: "set_model", provider: m.provider, modelId: m.id });
 					await this.refreshState();
 				} catch (err) {
 					new Notice(`Pi: ${(err as Error).message}`);
@@ -297,6 +346,17 @@ export class PiView extends ItemView {
 		} catch (err) {
 			new Notice(`Pi: ${(err as Error).message}`);
 		}
+	}
+
+	private pickThinking() {
+		new ThinkingModal(this.app, async (level) => {
+			try {
+				await this.plugin.rpc.send({ type: "set_thinking", level });
+				await this.refreshState();
+			} catch (err) {
+				new Notice(`Pi: ${(err as Error).message}`);
+			}
+		}).open();
 	}
 
 	/** Focus the prompt input. */
@@ -317,15 +377,20 @@ export class PiView extends ItemView {
 		this.updateContextChip();
 		// Tell Pi which files the user's [[links]] point to; it can't resolve them itself.
 		const links = resolveLinks(this.app, typed);
-		const message = ctx || links.length ? `${formatContext(ctx, links)}\n\n${typed}` : typed;
+		const context = ctx || links.length ? formatContext(ctx, links) : undefined;
+		const content = context ? `${context}\n\n${typed}` : typed;
 		this.scrollToBottom(true);
 		try {
 			await this.plugin.ensureRunning();
-			const payload: Record<string, unknown> = { message };
-			// While a run is active, new input steers it instead of erroring.
-			if (this.state.isStreaming) payload.streamingBehavior = "steer";
-			const res = await this.plugin.rpc.send<{ disposition: string }>("prompt", payload);
-			if (res?.disposition === "queued") this.flash("Queued — Pi will pick it up after the current step.");
+			// While a run is active, new input steers it.
+			const res = await this.plugin.rpc.send<{ disposition: string }>({
+				type: "prompt",
+				content,
+				data: { body: typed, context },
+				steer: this.state.isStreaming,
+			});
+			if (res?.disposition === "steered") this.flash("Sent — Pi will see it after the current step.");
+			else if (res?.disposition === "queued") this.flash("Queued — Pi will pick it up after this run.");
 		} catch (err) {
 			this.input.value = typed;
 			this.appendNotice((err as Error).message, "error");
@@ -334,7 +399,15 @@ export class PiView extends ItemView {
 
 	private async abort() {
 		try {
-			await this.plugin.rpc.send("abort");
+			await this.plugin.rpc.send({ type: "abort" });
+		} catch (err) {
+			new Notice(`Pi: ${(err as Error).message}`);
+		}
+	}
+
+	private async continueRun() {
+		try {
+			await this.plugin.rpc.send({ type: "continue" });
 		} catch (err) {
 			new Notice(`Pi: ${(err as Error).message}`);
 		}
@@ -344,63 +417,123 @@ export class PiView extends ItemView {
 
 	private handleEvent(e: PiEvent) {
 		switch (e.type) {
-			case "agent_start":
-				this.setStreaming(true);
+			case "snapshot":
+				this.renderSnapshot(e);
 				break;
-			case "agent_settled":
-				this.setStreaming(false);
-				this.transient = "";
-				this.updateStatus();
-				void this.refreshState().catch(() => {});
+			case "entries":
+				for (const entry of e.entries) this.renderEntry(entry);
 				break;
-			case "message_start":
-				if (e.message?.role === "assistant") this.startAssistant();
-				else this.renderMessage(e.message);
+			case "live":
+				this.applyLive(e.live);
 				break;
-			case "message_update":
-				this.onAssistantDelta(e.assistantMessageEvent);
+			case "state":
+				this.applyState(e.state);
 				break;
-			case "message_end":
-				if (e.message?.role === "assistant") this.finishAssistant(e.message);
-				else if (e.message?.role === "toolResult") this.renderMessage(e.message);
+			case "report":
+				this.appendNotice(`${e.kind.replace(/_/g, " ")}: ${e.message}`, "error");
 				break;
-			case "tool_execution_start":
-				this.tools.get(e.toolCallId)?.root.addClass("is-running");
-				break;
-			case "tool_execution_update": {
-				const t = this.tools.get(e.toolCallId);
-				if (t) t.result.setText(truncate(textOf(e.partialResult?.content)));
-				break;
-			}
-			case "tool_execution_end": {
-				const t = this.tools.get(e.toolCallId);
-				if (t) {
-					t.root.removeClass("is-running");
-					t.root.toggleClass("is-error", !!e.isError);
-					t.result.setText(truncate(textOf(e.result?.content)));
-				}
-				break;
-			}
-			case "auto_retry_start":
-				this.flash(`Retrying (${e.attempt}/${e.maxAttempts}): ${e.errorMessage ?? ""}`);
-				break;
-			case "compaction_start":
-				this.flash("Compacting context…");
-				break;
-			case "compaction_end":
-				this.flash("");
-				break;
-			case "session_info_changed":
-			case "thinking_level_changed":
-				void this.refreshState().catch(() => {});
-				break;
-			case "extension_ui_request":
-				void this.handleExtensionUi(e);
-				break;
-			case "extension_error":
-				this.appendNotice(`Extension error (${e.event}): ${e.error}`, "error");
+			case "mcp":
+				this.applyMcp(e.status);
 				break;
 		}
+	}
+
+	/** The header's MCP button (marked when a server needs the user), and a one-time prompt per server to sign in. */
+	private applyMcp(status: McpStatus) {
+		if (!this.mcpBtn) return;
+		this.mcpBtn.toggleClass("is-hidden", status.servers.length === 0 && status.errors.length === 0);
+		this.mcpBtn.toggleClass("has-attention", status.servers.some(needsAttention) || status.errors.length > 0);
+		this.mcpBtn.setAttr("aria-label", summarize(status));
+		for (const server of status.servers) {
+			if (server.state !== "needs-auth" || this.promptedSignIn.has(server.name)) continue;
+			this.promptedSignIn.add(server.name);
+			this.messagesEl.querySelector(".pi-empty")?.remove();
+			const el = this.messagesEl.createDiv({ cls: "pi-notice pi-notice-info pi-mcp-signin" });
+			el.createSpan({ text: `MCP server "${server.name}" needs you to sign in before Pi can use it.` });
+			const btn = el.createEl("button", { cls: "pi-retry", text: "Sign in" });
+			btn.onclick = () => {
+				el.remove();
+				void signIn(this.plugin, server.name);
+			};
+			this.scrollToBottom();
+		}
+	}
+
+	/** One committed transcript entry. */
+	private renderEntry(e: WireEntry) {
+		const message = e.model?.[0];
+		switch (e.kind) {
+			case OBSIDIAN_USER_ENTRY: {
+				const data = (e.data ?? {}) as ObsidianUserData;
+				this.renderUser(data.body ?? "", data.context ?? null);
+				break;
+			}
+			case "pi.user":
+				this.renderMessage(message);
+				break;
+			case "pi.assistant":
+				if (this.currentAssistant) this.finishAssistant(message);
+				else this.renderMessage(message);
+				break;
+			case "pi.tool-result":
+				this.renderMessage(message);
+				break;
+			case "pi.compaction":
+				this.appendNotice("Earlier conversation was compacted.", "info");
+				break;
+			case "pi.reset":
+				this.appendNotice("Context was reset; Pi doesn't see the messages above.", "info");
+				break;
+		}
+	}
+
+	/**
+	 * The conversation's live state: whether a run is going, the answer being streamed, running tools' output, retries
+	 * and compactions, and why the last run ended without an answer.
+	 */
+	private applyLive(live: WireLive) {
+		this.setStreaming(!!live.run);
+
+		const gen = live.generation;
+		if (gen?.message) this.updatePartial(gen.message, gen.attempt);
+		else this.discardPartial();
+
+		for (const slot of live.tools ?? []) {
+			const t = this.tools.get(slot.callId);
+			if (!t) continue;
+			const running = slot.status !== "done";
+			t.root.toggleClass("is-running", running);
+			if (running && slot.output) t.result.setText(truncate(stripAnsi(slot.output)));
+		}
+
+		const status: string[] = [];
+		if (gen?.retry) status.push(`Retrying${gen.retry.error ? `: ${gen.retry.error}` : ""}`);
+		else if (gen?.deferred) status.push("Waiting for the model…");
+		if (live.compactions?.length) status.push("Compacting context…");
+		this.liveStatus = status.join("  ·  ");
+		if (!live.run) this.transient = "";
+		this.updateStatus();
+
+		const failure = live.runFailure;
+		if (failure && failure.taskId !== this.shownFailure) {
+			this.shownFailure = failure.taskId;
+			// An abort already shows as "Aborted" on the answer it cut off.
+			if (failure.reason !== "aborted") this.renderFailure(failure);
+		}
+	}
+
+	private renderFailure(failure: NonNullable<WireLive["runFailure"]>) {
+		const text = FAILURE_TEXT[failure.reason] ?? `The run ended without an answer (${failure.reason}).`;
+		const el = this.messagesEl.createDiv({ cls: "pi-notice pi-notice-error" });
+		el.createSpan({ text: failure.detail ? `${text} ${stripAnsi(failure.detail)}` : text });
+		if (RETRYABLE.has(failure.reason)) {
+			const btn = el.createEl("button", { cls: "pi-retry", text: "Retry" });
+			btn.onclick = () => {
+				btn.disabled = true;
+				void this.continueRun();
+			};
+		}
+		this.scrollToBottom();
 	}
 
 	private startAssistant() {
@@ -410,47 +543,44 @@ export class PiView extends ItemView {
 		this.scrollToBottom();
 	}
 
-	private onAssistantDelta(ev: any) {
-		if (!ev || !this.currentAssistant) return;
-		const idx: number = ev.contentIndex;
-		switch (ev.type) {
-			case "text_start":
-				this.blocks.set(idx, this.makeTextBlock(this.currentAssistant, ""));
-				break;
-			case "text_delta":
-			case "text_end": {
-				let b = this.blocks.get(idx);
-				if (!b) this.blocks.set(idx, (b = this.makeTextBlock(this.currentAssistant, "")));
-				if (b.kind !== "text") return;
-				b.text = ev.type === "text_end" && typeof ev.content === "string" ? ev.content : b.text + (ev.delta ?? "");
-				b.dirty = true;
-				this.queueRender();
-				break;
-			}
-			case "thinking_start":
-				this.blocks.set(idx, this.makeThinkingBlock(this.currentAssistant, ""));
-				break;
-			case "thinking_delta":
-			case "thinking_end": {
-				let b = this.blocks.get(idx);
-				if (!b) this.blocks.set(idx, (b = this.makeThinkingBlock(this.currentAssistant, "")));
-				if (b.kind !== "thinking") return;
-				b.text = ev.type === "thinking_end" && typeof ev.content === "string" ? ev.content : b.text + (ev.delta ?? "");
-				b.body.setText(b.text);
-				this.scrollToBottom();
-				break;
-			}
-			case "toolcall_start": {
-				const el = this.makeToolBlock(this.currentAssistant, ev.id, ev.toolName, undefined);
-				this.blocks.set(idx, { kind: "tool", el });
-				break;
-			}
-			case "toolcall_end": {
-				const tc = ev.toolCall;
-				if (tc) this.fillToolArgs(tc.id, tc.name, tc.arguments);
-				break;
+	/** Bring the streamed answer up to date with the newest committed partial. */
+	private updatePartial(message: any, attempt: number) {
+		if (this.currentAssistant && attempt !== this.partialAttempt) this.discardPartial();
+		if (!this.currentAssistant) this.startAssistant();
+		this.partialAttempt = attempt;
+		const el = this.currentAssistant!;
+		const content: any[] = message?.content ?? [];
+		for (let i = 0; i < content.length; i++) {
+			const c = content[i];
+			let b = this.blocks.get(i);
+			if (c.type === "text") {
+				if (b?.kind !== "text") this.blocks.set(i, (b = this.makeTextBlock(el, "")));
+				if (b.kind === "text" && b.text !== (c.text ?? "")) {
+					b.text = c.text ?? "";
+					b.dirty = true;
+					this.queueRender();
+				}
+			} else if (c.type === "thinking") {
+				if (b?.kind !== "thinking") this.blocks.set(i, (b = this.makeThinkingBlock(el, "")));
+				if (b.kind === "thinking" && b.text !== (c.thinking ?? "")) {
+					b.text = c.thinking ?? "";
+					b.body.setText(b.text);
+				}
+			} else if (c.type === "toolCall") {
+				if (b?.kind !== "tool") this.blocks.set(i, { kind: "tool", el: this.makeToolBlock(el, c.id, c.name, c.arguments) });
+				else this.fillToolArgs(c.id, c.name, c.arguments);
 			}
 		}
+		this.scrollToBottom();
+	}
+
+	/** Drop a streamed answer that no entry replaced (a retry starts over). */
+	private discardPartial() {
+		if (!this.currentAssistant) return;
+		for (const b of this.blocks.values()) if (b.kind === "text") b.comp?.unload();
+		this.blocks.clear();
+		this.currentAssistant.remove();
+		this.currentAssistant = null;
 	}
 
 	private finishAssistant(message: any) {
@@ -462,39 +592,6 @@ export class PiView extends ItemView {
 		this.fillAssistant(el, message);
 		this.currentAssistant = null;
 		this.scrollToBottom();
-	}
-
-	private async handleExtensionUi(req: PiEvent) {
-		const rpc = this.plugin.rpc;
-		switch (req.method) {
-			case "notify":
-				new Notice(`Pi: ${stripAnsi(String(req.message ?? ""))}`);
-				return;
-			case "setStatus":
-				if (req.statusText) this.extStatus.set(req.statusKey, stripAnsi(String(req.statusText)));
-				else this.extStatus.delete(req.statusKey);
-				this.updateStatus();
-				return;
-			case "set_editor_text":
-				if (typeof req.text === "string") this.input.value = req.text;
-				return;
-			case "select": {
-				const value = await new SelectModal(this.app, req.title, req.options ?? []).ask();
-				rpc.respondUi(req.id, value === undefined ? { cancelled: true } : { value });
-				return;
-			}
-			case "confirm": {
-				const confirmed = await new ConfirmModal(this.app, req.title, req.message).ask();
-				rpc.respondUi(req.id, confirmed === undefined ? { cancelled: true } : { confirmed });
-				return;
-			}
-			case "input":
-			case "editor": {
-				const value = await new InputModal(this.app, req.title, req.placeholder ?? req.prefill ?? "", req.method === "editor").ask();
-				rpc.respondUi(req.id, value === undefined ? { cancelled: true } : { value });
-				return;
-			}
-		}
 	}
 
 	// ---- rendering -------------------------------------------------------
@@ -526,24 +623,30 @@ export class PiView extends ItemView {
 		el.setText(`Pi is running in ${this.plugin.vaultPath()}. Ask it anything about your notes.`);
 	}
 
+	private renderUser(body: string, context: string | null) {
+		this.messagesEl.querySelector(".pi-empty")?.remove();
+		const el = this.messagesEl.createDiv("pi-msg pi-user");
+		if (context) {
+			const details = el.createEl("details", { cls: "pi-user-context" });
+			const pane = /^Active pane: (.*)$/m.exec(context)?.[1];
+			const label = pane ? (pane.replace(/ \(.*\)$/, "").split("/").pop() ?? pane) : "linked notes";
+			details.createEl("summary", { text: context.includes("Selected text") ? `${label} + selection` : label });
+			details.createEl("pre", { text: context });
+			const key = selectionKeyFromBlock(context);
+			if (key) this.lastSentSelection = key;
+		}
+		renderWithLinks(el.createDiv(), body);
+		if (this.threadEmpty) this.setThreadEmpty(false);
+		this.scrollToBottom();
+	}
+
 	private renderMessage(m: any) {
 		if (!m) return;
 		this.messagesEl.querySelector(".pi-empty")?.remove();
 		switch (m.role) {
 			case "user": {
 				const { context, body } = splitContext(textOf(m.content));
-				const el = this.messagesEl.createDiv("pi-msg pi-user");
-				if (context) {
-					const details = el.createEl("details", { cls: "pi-user-context" });
-					const pane = /^Active pane: (.*)$/m.exec(context)?.[1];
-					const label = pane ? (pane.replace(/ \(.*\)$/, "").split("/").pop() ?? pane) : "linked notes";
-					details.createEl("summary", { text: context.includes("Selected text") ? `${label} + selection` : label });
-					details.createEl("pre", { text: context });
-					const key = selectionKeyFromBlock(context);
-					if (key) this.lastSentSelection = key;
-				}
-				renderWithLinks(el.createDiv(), body);
-				if (this.threadEmpty) this.setThreadEmpty(false);
+				this.renderUser(body, context);
 				break;
 			}
 			case "assistant":
@@ -554,19 +657,10 @@ export class PiView extends ItemView {
 				if (t) {
 					t.root.removeClass("is-running");
 					t.root.toggleClass("is-error", !!m.isError);
-					t.result.setText(truncate(textOf(m.content)));
+					t.result.setText(truncate(stripAnsi(textOf(m.content))));
 				}
 				break;
 			}
-			case "bashExecution":
-				this.appendNotice(`$ ${m.command ?? ""}\n${truncate(m.output ?? "")}`, "info");
-				break;
-			case "compactionSummary":
-				this.appendNotice("Earlier conversation was compacted.", "info");
-				break;
-			case "custom":
-				if (m.display) this.messagesEl.createDiv("pi-msg pi-custom").setText(textOf(m.content));
-				break;
 		}
 		this.scrollToBottom();
 	}
@@ -667,8 +761,8 @@ export class PiView extends ItemView {
 		if (!this.statusEl) return;
 		const parts: string[] = [];
 		if (this.state.isStreaming) parts.push("Working…");
+		if (this.liveStatus) parts.push(this.liveStatus);
 		if (this.transient) parts.push(this.transient);
-		parts.push(...this.extStatus.values());
 		this.statusEl.setText(parts.join("  ·  "));
 		this.statusEl.toggleClass("is-empty", parts.length === 0);
 	}
@@ -700,8 +794,8 @@ export class PiView extends ItemView {
 
 // ---- modals ---------------------------------------------------------------
 
-class ModelModal extends SuggestModal<PiModel> {
-	constructor(app: App, private models: PiModel[], private onPick: (m: PiModel) => void) {
+class ModelModal extends SuggestModal<WireModel> {
+	constructor(app: App, private models: WireModel[], private onPick: (m: WireModel) => void) {
 		super(app);
 		this.setPlaceholder("Pick a model");
 	}
@@ -709,107 +803,30 @@ class ModelModal extends SuggestModal<PiModel> {
 		const q = query.toLowerCase();
 		return this.models.filter((m) => `${m.provider}/${m.id} ${m.name ?? ""}`.toLowerCase().includes(q));
 	}
-	renderSuggestion(m: PiModel, el: HTMLElement) {
+	renderSuggestion(m: WireModel, el: HTMLElement) {
 		el.createDiv({ text: m.name || m.id });
 		el.createEl("small", { text: `${m.provider}/${m.id}`, cls: "pi-muted" });
 	}
-	onChooseSuggestion(m: PiModel) {
+	onChooseSuggestion(m: WireModel) {
 		this.onPick(m);
 	}
 }
 
-class SelectModal extends SuggestModal<string> {
-	private resolve!: (v: string | undefined) => void;
-	private chosen: string | undefined;
-	constructor(app: App, title: string, private options: string[]) {
-		super(app);
-		this.setPlaceholder(title);
-	}
-	ask() {
-		return new Promise<string | undefined>((r) => {
-			this.resolve = r;
-			this.open();
-		});
-	}
-	getSuggestions(q: string) {
-		return this.options.filter((o) => o.toLowerCase().includes(q.toLowerCase()));
-	}
-	renderSuggestion(o: string, el: HTMLElement) {
-		el.setText(o);
-	}
-	onChooseSuggestion(o: string) {
-		this.chosen = o;
-	}
-	onClose() {
-		// onChooseSuggestion runs before onClose; defer so we see the choice.
-		setTimeout(() => this.resolve(this.chosen), 0);
-	}
-}
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-class ConfirmModal extends Modal {
-	private result: boolean | undefined;
-	private resolve!: (v: boolean | undefined) => void;
-	constructor(app: App, private heading: string, private body?: string) {
+class ThinkingModal extends SuggestModal<string> {
+	constructor(app: App, private onPick: (level: string) => void) {
 		super(app);
+		this.setPlaceholder("Thinking level");
 	}
-	ask() {
-		return new Promise<boolean | undefined>((r) => {
-			this.resolve = r;
-			this.open();
-		});
+	getSuggestions(query: string) {
+		return THINKING_LEVELS.filter((l) => l.includes(query.toLowerCase()));
 	}
-	onOpen() {
-		this.titleEl.setText(this.heading);
-		if (this.body) this.contentEl.createEl("p", { text: this.body });
-		new Setting(this.contentEl)
-			.addButton((b) => b.setButtonText("No").onClick(() => this.done(false)))
-			.addButton((b) => b.setButtonText("Yes").setCta().onClick(() => this.done(true)));
+	renderSuggestion(level: string, el: HTMLElement) {
+		el.setText(level);
 	}
-	private done(v: boolean) {
-		this.result = v;
-		this.close();
-	}
-	onClose() {
-		this.resolve(this.result);
-	}
-}
-
-class InputModal extends Modal {
-	private result: string | undefined;
-	private resolve!: (v: string | undefined) => void;
-	constructor(app: App, private heading: string, private initial: string, private multiline: boolean) {
-		super(app);
-	}
-	ask() {
-		return new Promise<string | undefined>((r) => {
-			this.resolve = r;
-			this.open();
-		});
-	}
-	onOpen() {
-		this.titleEl.setText(this.heading);
-		const input = this.multiline
-			? this.contentEl.createEl("textarea", { cls: "pi-modal-input", attr: { rows: "10" } })
-			: this.contentEl.createEl("input", { cls: "pi-modal-input", type: "text" });
-		if (this.multiline) input.value = this.initial;
-		else input.placeholder = this.initial;
-		(input as HTMLElement).addEventListener("keydown", (e: KeyboardEvent) => {
-			if (e.key === "Enter" && (!this.multiline || e.metaKey || e.ctrlKey)) {
-				e.preventDefault();
-				this.result = input.value;
-				this.close();
-			}
-		});
-		new Setting(this.contentEl).addButton((b) =>
-			b.setButtonText("OK").setCta().onClick(() => {
-				this.result = input.value;
-				this.close();
-			}),
-		);
-		input.focus();
-	}
-	onClose() {
-		this.resolve(this.result);
+	onChooseSuggestion(level: string) {
+		this.onPick(level);
 	}
 }
 

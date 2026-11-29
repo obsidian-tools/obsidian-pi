@@ -1,2 +1,7 @@
 node_modules/
 main.js
+host.mjs
+data.json
+.env
+.env.*
+.DS_Store

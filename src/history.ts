@@ -2,6 +2,7 @@ import type { App } from "obsidian";
 import { homedir } from "os";
 import { isAbsolute, relative, resolve, sep } from "path";
 import { splitContext } from "./context";
+import { OBSIDIAN_USER_ENTRY, type ObsidianUserData, type WireEntry } from "./protocol";
 import type { PiEvent } from "./rpc";
 
 /*
@@ -31,6 +32,13 @@ interface AutomergeHistoryApi {
 const FILE_TOOLS = new Set(["write", "edit"]);
 /** Tools that may change any file; whatever changes while they run is attributed to Pi. */
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
+
+/** What the user typed, for a user-message entry; null for other entries. */
+function userPrompt(entry: WireEntry): string | null {
+	if (entry.kind === OBSIDIAN_USER_ENTRY) return String((entry.data as ObsidianUserData | undefined)?.body ?? "");
+	if (entry.kind === "pi.user") return splitContext(textOf(entry.model?.[0]?.content)).body;
+	return null;
+}
 
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
@@ -80,10 +88,17 @@ export class PiHistoryBridge {
 
 	handle(e: PiEvent) {
 		switch (e.type) {
-			case "message_end":
-				if (e.message?.role === "user") this.prompt = summarize(splitContext(textOf(e.message.content)).body);
+			case "snapshot":
+			case "entries":
+				// The newest user message is the prompt the following edits answer.
+				for (const entry of e.entries) {
+					const prompt = userPrompt(entry);
+					if (prompt !== null) this.prompt = summarize(prompt);
+				}
 				break;
-			case "tool_execution_start": {
+			case "tool_start": {
+				// A call can pass its checks more than once (after a restart); record it once.
+				if (this.edits.has(e.toolCallId)) return;
 				let paths: string[] | null;
 				if (FILE_TOOLS.has(e.toolName)) {
 					const p = this.toVaultPath(e.args?.path ?? e.args?.file_path);
@@ -97,7 +112,7 @@ export class PiHistoryBridge {
 				this.edits.set(e.toolCallId, author.beginEdit(paths, { label: e.toolName, context: this.prompt || undefined }));
 				break;
 			}
-			case "tool_execution_end": {
+			case "tool_end": {
 				const edit = this.edits.get(e.toolCallId);
 				if (!edit) return;
 				this.edits.delete(e.toolCallId);
@@ -107,7 +122,7 @@ export class PiHistoryBridge {
 		}
 	}
 
-	/** Pi went away mid-tool: close out whatever was in flight. */
+	/** The host went away mid-tool: close out whatever was in flight. */
 	endAll() {
 		for (const edit of this.edits.values()) void edit.end().catch(() => {});
 		this.edits.clear();

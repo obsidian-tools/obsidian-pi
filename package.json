@@ -13,6 +13,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.43.13",
     "@types/node": "^26.6.6",
+    "@types/proper-lockfile": "4.1.4",
     "builtin-modules": "^5.5.0",
     "esbuild": "^0.28.2",
     "obsidian": "^1.14.4",
@@ -20,5 +21,12 @@
   },
   "allowScripts": {
     "esbuild@0.28.2": true
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-durable": "1.6.0",
+    "@earendil-works/pi-mcp": "1.6.0",
+    "proper-lockfile": "4.1.2"
   }
 }

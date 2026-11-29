@@ -3,7 +3,8 @@
   "name": "Pi Agent",
   "version": "0.1.0",
   "minAppVersion": "1.5.0",
-  "description": "Chat with the Pi coding agent from a panel in the right sidebar.",
+  "description": "Chat with a durable Pi agent from a panel in the right sidebar.",
   "author": "just-be",
+  "authorUrl": "https://github.com/just-be-dev",
   "isDesktopOnly": true
 }
