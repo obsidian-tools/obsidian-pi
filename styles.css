@@ -21,6 +21,41 @@
   white-space: nowrap;
   width: auto !important;
 }
+.pi-thinking-level {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+  width: auto !important;
+}
+.pi-thinking-level.is-hidden { display: none; }
+.pi-mcp-button.is-hidden { display: none; }
+.pi-mcp-button { position: relative; }
+.pi-mcp-button.has-attention::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-orange);
+}
+.pi-mcp-row { display: flex; align-items: baseline; gap: 8px; }
+.pi-mcp-name { font-weight: var(--font-semibold); }
+.pi-mcp-state { font-size: var(--font-ui-smaller); color: var(--text-muted); }
+.pi-mcp-connected { color: var(--color-green); }
+.pi-mcp-needs-auth, .pi-mcp-signing-in { color: var(--color-orange); }
+.pi-mcp-failed, .pi-mcp-disconnected { color: var(--text-error); }
+.pi-mcp-action { margin-left: auto; font-size: var(--font-ui-smaller); color: var(--text-accent); }
+.pi-mcp-row .pi-muted { font-size: var(--font-ui-smaller); }
+.pi-mcp-desc, .pi-mcp-error { display: block; }
+.pi-mcp-error { color: var(--text-error); }
+.pi-mcp-signin { font-family: inherit; }
+.pi-retry {
+  margin-left: 8px;
+  font-size: var(--font-ui-smaller);
+  padding: 2px 8px;
+  height: auto;
+}
 .pi-messages {
   flex: 1;
   overflow-y: auto;

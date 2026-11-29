@@ -3,24 +3,9 @@ import { existsSync } from "fs";
 import { userInfo } from "os";
 import { delimiter, join } from "path";
 
-// Shapes we care about from Pi's RPC protocol (docs/rpc.md, docs/json.md).
-export type PiEvent = { type: string; [key: string]: any };
+import type { HostCommand, HostConfig, HostEvent } from "./protocol";
 
-export interface PiModel {
-	id: string;
-	name?: string;
-	provider: string;
-	reasoning?: boolean;
-}
-
-export interface PiState {
-	model?: PiModel;
-	thinkingLevel?: string;
-	isStreaming: boolean;
-	sessionId?: string;
-	sessionName?: string;
-	messageCount?: number;
-}
+export type PiEvent = Exclude<HostEvent, { type: "response" }>;
 
 interface Pending {
 	resolve: (data: any) => void;
@@ -73,9 +58,11 @@ function findOnPath(bin: string, path: string): string | null {
 }
 
 export interface PiRpcOptions {
-	binary: string; // empty = look up "pi" on the login-shell PATH
-	cwd: string;
-	args: string[];
+	/** Node binary; empty = look up `node` on the login-shell PATH. */
+	node: string;
+	/** The bundled pi-durable host (host.mjs). */
+	hostPath: string;
+	config: HostConfig;
 }
 
 export class PiRpc {
@@ -86,6 +73,10 @@ export class PiRpc {
 	private listeners = new Set<(e: PiEvent) => void>();
 	private exitListeners = new Set<(msg: string) => void>();
 	private stderrTail = "";
+	/** A start in progress, so concurrent starts spawn one host. */
+	private starting: Promise<void> | null = null;
+	/** Bumped by stop(), so a start still waiting for the shell env doesn't spawn a host nobody will stop. */
+	private generation = 0;
 
 	constructor(private opts: PiRpcOptions) {}
 
@@ -107,14 +98,24 @@ export class PiRpc {
 		return () => this.exitListeners.delete(fn);
 	}
 
-	async start(): Promise<void> {
-		if (this.proc) return;
-		const env = await getShellEnv();
-		const bin = this.opts.binary.trim() || findOnPath("pi", env.PATH ?? "");
-		if (!bin) throw new Error("Couldn't find the `pi` binary on your shell PATH. Set its path in the Pi Agent settings.");
+	start(): Promise<void> {
+		if (this.proc) return Promise.resolve();
+		this.starting ??= this.spawnHost().finally(() => {
+			this.starting = null;
+		});
+		return this.starting;
+	}
 
-		const proc = spawn(bin, ["--mode", "rpc", ...this.opts.args], {
-			cwd: this.opts.cwd,
+	private async spawnHost(): Promise<void> {
+		const generation = this.generation;
+		const env = await getShellEnv();
+		if (generation !== this.generation) throw new Error("The Pi host was stopped while starting");
+		const bin = this.opts.node.trim() || findOnPath("node", env.PATH ?? "");
+		if (!bin) throw new Error("Couldn't find `node` (22.5 or newer) on your shell PATH. Set its path in the Pi Agent settings.");
+		if (!existsSync(this.opts.hostPath)) throw new Error(`Missing ${this.opts.hostPath}. Run \`npm run build\` in the plugin folder.`);
+
+		const proc = spawn(bin, [this.opts.hostPath, JSON.stringify(this.opts.config)], {
+			cwd: this.opts.config.vault,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
@@ -136,14 +137,14 @@ export class PiRpc {
 			this.pending.clear();
 			for (const fn of this.exitListeners) fn(msg);
 		};
-		proc.on("error", (err) => finish(`Failed to start pi: ${err.message}`));
+		proc.on("error", (err) => finish(`Failed to start the Pi host: ${err.message}`));
 		proc.on("exit", (code, signal) => {
 			const tail = this.stderrTail.trim();
-			finish(`pi exited (${signal ?? `code ${code}`})${tail ? `\n${tail}` : ""}`);
+			finish(`Pi host exited (${signal ?? `code ${code}`})${tail ? `\n${tail}` : ""}`);
 		});
 	}
 
-	/** Pi's JSONL framing: split on LF only (not U+2028/2029), strip optional CR. */
+	/** JSONL framing: split on LF only (not U+2028/2029), strip optional CR. */
 	private onStdout(chunk: string) {
 		this.buffer += chunk;
 		let nl: number;
@@ -152,7 +153,7 @@ export class PiRpc {
 			this.buffer = this.buffer.slice(nl + 1);
 			if (line.endsWith("\r")) line = line.slice(0, -1);
 			if (!line.trim()) continue;
-			let rec: PiEvent;
+			let rec: HostEvent;
 			try {
 				rec = JSON.parse(line);
 			} catch {
@@ -163,28 +164,29 @@ export class PiRpc {
 		}
 	}
 
-	private dispatch(rec: PiEvent) {
-		if (rec.type === "response" && typeof rec.id === "string" && this.pending.has(rec.id)) {
-			const p = this.pending.get(rec.id)!;
+	private dispatch(rec: HostEvent) {
+		if (rec.type === "response") {
+			const p = this.pending.get(rec.id);
+			if (!p) return;
 			this.pending.delete(rec.id);
 			if (rec.success) p.resolve(rec.data);
-			else p.reject(new Error(rec.error ?? `${rec.command} failed`));
+			else p.reject(new Error(rec.error ?? "Command failed"));
 			return;
 		}
 		for (const fn of this.listeners) fn(rec);
 	}
 
 	private write(obj: object) {
-		if (!this.proc) throw new Error("pi is not running");
+		if (!this.proc) throw new Error("The Pi host is not running");
 		this.proc.stdin.write(JSON.stringify(obj) + "\n");
 	}
 
-	send<T = any>(type: string, payload: Record<string, unknown> = {}): Promise<T> {
+	send<T = any>(command: HostCommand): Promise<T> {
 		const id = `obsidian-${this.nextId++}`;
 		return new Promise<T>((resolve, reject) => {
 			this.pending.set(id, { resolve, reject });
 			try {
-				this.write({ id, type, ...payload });
+				this.write({ id, ...command });
 			} catch (err) {
 				this.pending.delete(id);
 				reject(err as Error);
@@ -192,16 +194,14 @@ export class PiRpc {
 		});
 	}
 
-	/** Reply to an extension_ui_request (no response record comes back). */
-	respondUi(id: string, body: Record<string, unknown>) {
-		this.write({ type: "extension_ui_response", id, ...body });
-	}
 
 	stop(): Promise<void> {
+		this.generation++;
 		const proc = this.proc;
 		if (!proc) return Promise.resolve();
 		const exited = new Promise<void>((r) => proc.once("exit", () => r()));
-		// Closing stdin asks pi for an orderly shutdown; SIGTERM as a backstop.
+		// Closing stdin asks the host for an orderly shutdown; SIGTERM as a backstop. Everything is committed as it
+		// happens, so even a hard stop loses nothing a restart can't resume.
 		proc.stdin.end();
 		setTimeout(() => {
 			if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
