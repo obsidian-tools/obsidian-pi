@@ -335,7 +335,7 @@ export class PiView extends ItemView {
 		try {
 			await this.plugin.ensureRunning();
 			const models = await this.plugin.rpc.send<WireModel[]>({ type: "get_models" });
-			new ModelModal(this.app, models, async (m) => {
+			new ModelModal(this.app, models, this.state?.model, async (m) => {
 				try {
 					await this.plugin.rpc.send({ type: "set_model", provider: m.provider, modelId: m.id });
 					await this.refreshState();
@@ -795,17 +795,21 @@ export class PiView extends ItemView {
 // ---- modals ---------------------------------------------------------------
 
 class ModelModal extends SuggestModal<WireModel> {
-	constructor(app: App, private models: WireModel[], private onPick: (m: WireModel) => void) {
+	constructor(app: App, private models: WireModel[], private current: WireModel | undefined, private onPick: (m: WireModel) => void) {
 		super(app);
-		this.setPlaceholder("Pick a model");
+		this.setPlaceholder("Pick a model (the ones you have a login or API key for)");
+		this.emptyStateText = models.length ? "No matching model." : "No models available: log in with pi /login or set an API key.";
+		// Keep the conversation's model visible even when it isn't usable any more.
+		if (current && !models.some((m) => m.provider === current.provider && m.id === current.id)) this.models = [{ ...current, providerName: "⚠ not available (unknown model or no login)" }, ...models];
 	}
 	getSuggestions(query: string) {
 		const q = query.toLowerCase();
-		return this.models.filter((m) => `${m.provider}/${m.id} ${m.name ?? ""}`.toLowerCase().includes(q));
+		return this.models.filter((m) => `${m.provider}/${m.id} ${m.name ?? ""} ${m.providerName ?? ""}`.toLowerCase().includes(q));
 	}
 	renderSuggestion(m: WireModel, el: HTMLElement) {
-		el.createDiv({ text: m.name || m.id });
-		el.createEl("small", { text: `${m.provider}/${m.id}`, cls: "pi-muted" });
+		const isCurrent = m.provider === this.current?.provider && m.id === this.current?.id;
+		el.createDiv({ text: `${m.name || m.id}${isCurrent ? " ✓" : ""}` });
+		el.createEl("small", { text: `${m.providerName ?? m.provider} · ${m.provider}/${m.id}`, cls: "pi-muted" });
 	}
 	onChooseSuggestion(m: WireModel) {
 		this.onPick(m);

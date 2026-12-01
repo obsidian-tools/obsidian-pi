@@ -30,6 +30,8 @@ export interface WireModel {
 	id: string;
 	name?: string;
 	reasoning?: boolean;
+	/** The provider's readable name (get_models only). */
+	providerName?: string;
 }
 
 export interface HostState {
@@ -109,7 +111,16 @@ export type HostCommand =
 	 */
 	| { type: "oneshot"; model?: string; system: string; prompt: string; maxTokens?: number }
 	/** Whether `model` ("provider/modelId") would answer a oneshot, or what falls back. Answers with a ModelCheck. */
-	| { type: "check_model"; model: string };
+	| { type: "check_model"; model: string }
+	/** Whether "provider/modelId" is usable: known to pi-ai and its provider has auth. Answers with a ModelStatus. */
+	| { type: "model_status"; model: string };
+
+export interface ModelStatus {
+	/** The model, if pi-ai knows it. */
+	model?: WireModel;
+	/** Why it can't be used (bad form, unknown model, no login); absent when it can. */
+	problem?: string;
+}
 
 /** Which model a oneshot uses. */
 export interface ModelCheck {

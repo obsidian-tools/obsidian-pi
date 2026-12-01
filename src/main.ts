@@ -8,6 +8,7 @@ import { basename, join } from "path";
 import { ContextTracker, inactiveSelection } from "./context";
 import { PiHistoryBridge } from "./history";
 import { McpModal } from "./mcp";
+import { addModelDropdown, loadModels } from "./model-picker";
 import type { McpStatus, ModelCheck } from "./protocol";
 import { PiRpc, type PiRpcOptions } from "./rpc";
 import { SelectionActions } from "./selection";
@@ -25,7 +26,7 @@ export interface PiAgentSettings {
 	contextMode: "new-thread" | "every-message" | "off";
 	/** MCP servers from pi's mcp.json the panel doesn't connect. */
 	disabledMcpServers: string[];
-	/** "provider/modelId" for one-shot calls (selection actions); falls back to the panel's model. */
+	/** "provider/modelId" for one-shot calls (selection actions); empty = same as the panel. Falls back to the panel's model. */
 	fastModel: string;
 }
 
@@ -271,15 +272,23 @@ class PiSettingTab extends PluginSettingTab {
 				}),
 			);
 
-		new Setting(containerEl)
-			.setName("Default model")
-			.setDesc("provider/model for new conversations, e.g. anthropic/claude-opus-5-5. Leave empty to use pi's default model.")
-			.addText((t) =>
-				t.setPlaceholder("pi default").setValue(s.model).onChange(async (v) => {
-					s.model = v.trim();
+		// One fetch of the host's usable models for every model dropdown on this tab.
+		const models = loadModels(this.plugin);
+		models.catch(() => undefined);
+		addModelDropdown(
+			new Setting(containerEl).setName("Default model").setDesc("For new conversations. Lists the models you have a login or API key for; pi default uses ~/.pi/agent/settings.json."),
+			this.plugin,
+			models,
+			{
+				value: s.model,
+				emptyLabel: "pi default",
+				placeholder: "provider/model",
+				onChange: async (v) => {
+					s.model = v;
 					await this.plugin.saveSettings();
-				}),
-			);
+				},
+			},
+		);
 
 		new Setting(containerEl)
 			.setName("Thinking level")
@@ -320,7 +329,7 @@ class PiSettingTab extends PluginSettingTab {
 
 		this.displayMcp(containerEl);
 
-		displayFastModel(this.plugin, containerEl);
+		displayFastModel(this.plugin, containerEl, models);
 		this.actionsEl = containerEl.createDiv("pi-actions-settings");
 		displayActionSettings(this.plugin, this.actionsEl);
 		// Pick up changes made elsewhere since it was last shown.

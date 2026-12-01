@@ -38,6 +38,7 @@ import {
 	type HostEvent,
 	type HostState,
 	type ModelCheck,
+	type ModelStatus,
 	type OneshotResult,
 	type Snapshot,
 	type WireEntry,
@@ -263,18 +264,32 @@ async function openCurrent(): Promise<Conversation> {
  * The model a oneshot uses: `requested` ("provider/modelId") if it exists and its provider has a login, else the panel's
  * model, with the reason.
  */
+async function modelStatus(spec: string): Promise<ModelStatus> {
+	const want = spec.trim();
+	const slash = want.indexOf("/");
+	const provider = slash > 0 ? want.slice(0, slash) : "";
+	const id = slash > 0 ? want.slice(slash + 1) : "";
+	if (!provider || !id) return { problem: `"${want}" isn't in provider/model form` };
+	if (!models.getModel(provider, id)) {
+		const known = models.getProvider(provider);
+		return { problem: known ? `${known.name} has no model "${id}"` : `Unknown provider "${provider}" (pi extensions' providers aren't loaded here)` };
+	}
+	const model = wireModel(provider, id);
+	if (!(await models.checkAuth(provider).catch(() => undefined))) return { model, problem: `No login or API key for ${models.getProvider(provider)?.name ?? provider} (run pi /login)` };
+	return { model };
+}
+
+/**
+ * The model a oneshot uses: `requested` ("provider/modelId") if it exists and its provider has auth, else the panel's
+ * model, with the reason. Empty means "same as the panel" and isn't a fallback.
+ */
 async function oneshotModel(requested: string | undefined): Promise<ModelCheck> {
 	let fallbackReason: string | undefined;
-	const want = requested?.trim();
-	if (want) {
-		const slash = want.indexOf("/");
-		const provider = slash > 0 ? want.slice(0, slash) : "";
-		const id = slash > 0 ? want.slice(slash + 1) : "";
-		if (!provider || !id) fallbackReason = `"${want}" isn't in provider/model form`;
-		else if (!models.getModel(provider, id)) fallbackReason = `Unknown model ${want}`;
-		else if (!(await models.checkAuth(provider).catch(() => undefined))) fallbackReason = `No login for ${provider} (run pi /login)`;
-		else return { model: wireModel(provider, id) };
-	} else fallbackReason = "No fast model set";
+	if (requested?.trim()) {
+		const status = await modelStatus(requested);
+		if (!status.problem) return { model: status.model };
+		fallbackReason = status.problem;
+	}
 	const agent = await current.agent(ctx);
 	return { model: agent.model ? wireModel(agent.model.provider, agent.model.modelId) : undefined, fallbackReason };
 }
@@ -336,7 +351,7 @@ async function handle(cmd: HostCommand): Promise<unknown> {
 		case "get_state":
 			return stateOf((await harness.snapshot(LiveDoc, current.id, ctx)) as WireLive | undefined);
 		case "get_models":
-			return (await models.getAvailable()).map((m) => ({ provider: m.provider, id: m.id, name: m.name, reasoning: m.reasoning }));
+			return (await models.getAvailable()).map((m) => ({ provider: m.provider, id: m.id, name: m.name, reasoning: m.reasoning, providerName: models.getProvider(m.provider)?.name }));
 		case "set_model":
 			if (!models.getModel(cmd.provider, cmd.modelId)) throw new Error(`Unknown model ${cmd.provider}/${cmd.modelId}`);
 			await current.configure({ model: { provider: cmd.provider, modelId: cmd.modelId } }, ctx);
@@ -384,6 +399,8 @@ async function handle(cmd: HostCommand): Promise<unknown> {
 			return oneshot(cmd);
 		case "check_model":
 			return oneshotModel(cmd.model);
+		case "model_status":
+			return modelStatus(cmd.model);
 	}
 }
 
@@ -407,7 +424,8 @@ function dispatch(id: string, cmd: HostCommand) {
 		cmd.type === "mcp_reconnect" ||
 		// Outside the conversation, so they don't wait behind it (and several can run at once).
 		cmd.type === "oneshot" ||
-		cmd.type === "check_model"
+		cmd.type === "check_model" ||
+		cmd.type === "model_status"
 	)
 		void run();
 	else queue = queue.then(run);

@@ -7,32 +7,29 @@ import { type App, debounce, Notice, Setting, SuggestModal } from "obsidian";
 import { type ActionOutput, DEFAULT_FAST_MODEL, formatOutput, MAX_ALTERNATIVES, type SelectionAction } from "./actions";
 import type { ActionRevision } from "./action-store";
 import type PiAgentPlugin from "./main";
-import type { ModelCheck } from "./protocol";
+import { addModelDropdown } from "./model-picker";
+import type { ModelCheck, WireModel } from "./protocol";
 
-export function displayFastModel(plugin: PiAgentPlugin, containerEl: HTMLElement) {
+export function displayFastModel(plugin: PiAgentPlugin, containerEl: HTMLElement, models: Promise<WireModel[]>) {
 	new Setting(containerEl).setName("Selection actions").setHeading();
 	const s = plugin.settings;
-	let warning: HTMLElement;
 	const setting = new Setting(containerEl)
 		.setName("Fast model")
-		.setDesc(`provider/model for selection actions, e.g. ${DEFAULT_FAST_MODEL}. If it's unavailable, actions use the panel's model.`)
-		.addText((t) =>
-			t
-				.setPlaceholder(DEFAULT_FAST_MODEL)
-				.setValue(s.fastModel)
-				.onChange(
-					debounce(
-						async (v: string) => {
-							s.fastModel = v.trim();
-							await plugin.saveSettings();
-							await check();
-						},
-						600,
-						true,
-					),
-				),
-		);
-	warning = setting.descEl.createDiv({ cls: "pi-setting-warning" });
+		.setDesc(`For selection actions (default ${DEFAULT_FAST_MODEL}). If it's unavailable, actions use the panel's model.`);
+	const warning = setting.descEl.createDiv({ cls: "pi-setting-warning" });
+	addModelDropdown(setting, plugin, models, {
+		value: s.fastModel,
+		emptyLabel: "Same as panel",
+		placeholder: DEFAULT_FAST_MODEL,
+		warningEl: warning,
+		// The fallback check below says the same thing, plus what answers instead.
+		noWarning: true,
+		onChange: async (v) => {
+			s.fastModel = v;
+			await plugin.saveSettings();
+			await check();
+		},
+	});
 	const show = (c: ModelCheck | null) => {
 		warning.empty();
 		if (!c?.fallbackReason) return;
@@ -53,6 +50,8 @@ export function displayFastModel(plugin: PiAgentPlugin, containerEl: HTMLElement
 	};
 	show(plugin.fastModelCheck);
 	void check();
+	// The list starts the host if it wasn't running; check again once it's up.
+	models.then(() => check(), () => undefined);
 }
 
 const OUTPUTS: Record<string, string> = { replace: "Replace (one result)" };
