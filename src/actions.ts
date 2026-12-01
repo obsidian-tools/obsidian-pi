@@ -11,8 +11,13 @@
 /** Vault-relative path of the store. Dot-folders are hidden from Obsidian's file explorer. */
 export const ACTIONS_PATH = ".pi/selection-actions.md";
 
-/** Default fast model for one-shot calls: Claude Haiku 5.5, the newest Haiku in the bundled pi-ai. */
-export const DEFAULT_FAST_MODEL = "anthropic/claude-haiku-5-5";
+/**
+ * Default fast model for one-shot calls: "auto", the newest Haiku you can use, preferring the panel model's provider,
+ * then pi-sub-anthropic, then anthropic (claude-haiku-5-5 in the bundled pi-ai). Resolved by the host.
+ */
+export const DEFAULT_FAST_MODEL = "auto";
+/** The default before "auto"; a saved copy of it is migrated to "auto". */
+export const LEGACY_DEFAULT_FAST_MODEL = "anthropic/claude-haiku-5-5";
 
 export const MAX_ALTERNATIVES = 10;
 const DEFAULT_ALTERNATIVES = 3;

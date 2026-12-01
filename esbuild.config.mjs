@@ -28,6 +28,9 @@ const host = await esbuild.context({
   sourcemap: prod ? false : "inline",
   treeShaking: true,
   outfile: "host.mjs",
+  // pi-coding-agent's extension loader: with PI_BUNDLED_NODE it serves pi's packages (pi-ai, pi-coding-agent, typebox,
+  // …) to extensions from this bundle as virtual modules, like the pi CLI binary, instead of resolving them on disk.
+  define: { PI_BUNDLED_NODE: "true" },
   banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
   logLevel: "info",
 });

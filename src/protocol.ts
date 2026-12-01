@@ -128,7 +128,12 @@ export interface ModelCheck {
 	model?: WireModel;
 	/** Why the requested model isn't used (the panel's model answers instead). */
 	fallbackReason?: string;
+	/** The model was picked automatically (fast model "auto"). */
+	automatic?: boolean;
 }
+
+/** Fast model setting meaning "the newest Haiku you can use, preferring the panel's provider, then pi-sub-anthropic". */
+export const AUTO_FAST_MODEL = "auto";
 
 export interface OneshotResult extends ModelCheck {
 	text: string;

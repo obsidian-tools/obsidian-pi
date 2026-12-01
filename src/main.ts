@@ -1,6 +1,6 @@
 import { createHash } from "crypto";
 import { App, FileSystemAdapter, Notice, Plugin, PluginSettingTab, Setting, normalizePath } from "obsidian";
-import { DEFAULT_FAST_MODEL } from "./actions";
+import { DEFAULT_FAST_MODEL, LEGACY_DEFAULT_FAST_MODEL } from "./actions";
 import { ActionStore } from "./action-store";
 import { displayActionSettings, displayFastModel } from "./actions-settings";
 import { homedir } from "os";
@@ -238,6 +238,8 @@ export default class PiAgentPlugin extends Plugin {
 
 	async loadSettings() {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		// Saving settings stores every default; the old fast-model default was never a choice, so follow the new one.
+		if (this.settings.fastModel === LEGACY_DEFAULT_FAST_MODEL) this.settings.fastModel = DEFAULT_FAST_MODEL;
 	}
 
 	async saveSettings() {

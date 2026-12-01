@@ -4,23 +4,24 @@
  * .pi/selection-actions.md through the store.
  */
 import { type App, debounce, Notice, Setting, SuggestModal } from "obsidian";
-import { type ActionOutput, DEFAULT_FAST_MODEL, formatOutput, MAX_ALTERNATIVES, type SelectionAction } from "./actions";
+import { type ActionOutput, formatOutput, MAX_ALTERNATIVES, type SelectionAction } from "./actions";
 import type { ActionRevision } from "./action-store";
 import type PiAgentPlugin from "./main";
 import { addModelDropdown } from "./model-picker";
-import type { ModelCheck, WireModel } from "./protocol";
+import { AUTO_FAST_MODEL, type ModelCheck, type WireModel } from "./protocol";
 
 export function displayFastModel(plugin: PiAgentPlugin, containerEl: HTMLElement, models: Promise<WireModel[]>) {
 	new Setting(containerEl).setName("Selection actions").setHeading();
 	const s = plugin.settings;
 	const setting = new Setting(containerEl)
 		.setName("Fast model")
-		.setDesc(`For selection actions (default ${DEFAULT_FAST_MODEL}). If it's unavailable, actions use the panel's model.`);
+		.setDesc("For selection actions. Automatic picks the newest Haiku you have a login for, preferring the panel model's provider, then pi-sub-anthropic. If the model is unavailable, actions use the panel's model.");
 	const warning = setting.descEl.createDiv({ cls: "pi-setting-warning" });
 	addModelDropdown(setting, plugin, models, {
 		value: s.fastModel,
 		emptyLabel: "Same as panel",
-		placeholder: DEFAULT_FAST_MODEL,
+		placeholder: "provider/model, or auto",
+		extraOptions: [{ value: AUTO_FAST_MODEL, label: "Automatic (newest Haiku)" }],
 		warningEl: warning,
 		// The fallback check below says the same thing, plus what answers instead.
 		noWarning: true,
@@ -32,6 +33,7 @@ export function displayFastModel(plugin: PiAgentPlugin, containerEl: HTMLElement
 	});
 	const show = (c: ModelCheck | null) => {
 		warning.empty();
+		if (c?.automatic && c.model) warning.createDiv({ cls: "pi-muted", text: `Automatic: ${c.model.name ?? c.model.id} (${c.model.provider}/${c.model.id}).` });
 		if (!c?.fallbackReason) return;
 		const used = c.model ? `${c.model.provider}/${c.model.id}` : "no model";
 		warning.setText(`⚠ ${c.fallbackReason}. Actions use the panel's model (${used}) instead.`);

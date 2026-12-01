@@ -20,6 +20,8 @@ export interface ModelDropdownOptions {
 	onChange: (value: string) => Promise<void> | void;
 	/** Where to show the "saved model isn't available" warning; the setting's description if omitted. */
 	warningEl?: HTMLElement;
+	/** Choices listed after the empty one, before the models (e.g. "Automatic"). */
+	extraOptions?: Array<{ value: string; label: string }>;
 	/** Skip the built-in warning (the caller shows its own). */
 	noWarning?: boolean;
 }
@@ -38,12 +40,14 @@ export function addModelDropdown(setting: Setting, plugin: PiAgentPlugin, models
 	const warning = opts.warningEl ?? setting.descEl.createDiv({ cls: "pi-setting-warning" });
 	const dropdown = new DropdownComponent(setting.controlEl);
 	dropdown.selectEl.addClass("pi-model-dropdown");
-	dropdown.addOption(opts.value, opts.value ? `${opts.value} (loading…)` : opts.emptyLabel).setValue(opts.value).setDisabled(true);
+	const extra = opts.extraOptions ?? [];
+	const extraLabel = extra.find((o) => o.value === opts.value)?.label;
+	dropdown.addOption(opts.value, extraLabel ?? (opts.value ? `${opts.value} (loading…)` : opts.emptyLabel)).setValue(opts.value).setDisabled(true);
 	let value = opts.value;
 
 	const showProblem = async () => {
 		warning.empty();
-		if (opts.noWarning || !value) return;
+		if (opts.noWarning || !value || extra.some((o) => o.value === value)) return;
 		try {
 			const status = await plugin.rpc.send<ModelStatus>({ type: "model_status", model: value });
 			if (status.problem) warning.setText(`⚠ ${value}: ${status.problem}.`);
@@ -57,7 +61,8 @@ export function addModelDropdown(setting: Setting, plugin: PiAgentPlugin, models
 			const select = dropdown.selectEl;
 			select.empty();
 			select.createEl("option", { value: "", text: opts.emptyLabel });
-			const known = list.some((m) => `${m.provider}/${m.id}` === value);
+			for (const o of extra) select.createEl("option", { value: o.value, text: o.label });
+			const known = extra.some((o) => o.value === value) || list.some((m) => `${m.provider}/${m.id}` === value);
 			if (value && !known) select.createEl("option", { value, text: `⚠ ${value} (not available)` });
 			const groups = new Map<string, WireModel[]>();
 			for (const m of list) {

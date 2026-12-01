@@ -7,7 +7,6 @@
  */
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
-import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import {
 	type AgentChange,
 	type Conversation,
@@ -27,9 +26,8 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { mkdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import {
 	OBSIDIAN_USER_ENTRY,
@@ -37,6 +35,7 @@ import {
 	type HostConfig,
 	type HostEvent,
 	type HostState,
+	AUTO_FAST_MODEL,
 	type ModelCheck,
 	type ModelStatus,
 	type OneshotResult,
@@ -45,8 +44,8 @@ import {
 	type WireLive,
 	type WireModel,
 } from "../protocol";
-import { AuthJsonStore } from "./auth";
 import { McpManager } from "./mcp";
+import { automaticFastModel, loadModels, piDir, readPiSettings } from "./models";
 import { createVaultExtension } from "./prompt";
 
 // Libraries may log; keep stdout for the protocol.
@@ -71,16 +70,11 @@ function errorText(err: unknown): string {
 
 // Bundle the OAuth flows (token refresh) instead of loading them from pi-ai's own files, which aren't shipped.
 registerLazyOAuthFlows();
-const piDir = join(homedir(), ".pi", "agent");
-const models = builtinModels({ credentials: new AuthJsonStore(join(piDir, "auth.json")) });
-
-function readPiSettings(): { defaultProvider?: string; defaultModel?: string; defaultThinkingLevel?: string } {
-	try {
-		return JSON.parse(readFileSync(join(piDir, "settings.json"), "utf8"));
-	} catch {
-		return {};
-	}
-}
+// pi's ModelRuntime plus the providers your pi extensions register (pi-sub-anthropic, …).
+const loaded = await loadModels();
+const models = loaded.models;
+if (loaded.extensionProviders.length) console.error(`[models] extension providers: ${loaded.extensionProviders.join(", ")}`);
+for (const p of loaded.problems) console.error(`[models] ${p}`);
 
 function wireModel(provider: string, id: string): WireModel {
 	const m = models.getModel(provider, id);
@@ -285,7 +279,12 @@ async function modelStatus(spec: string): Promise<ModelStatus> {
  */
 async function oneshotModel(requested: string | undefined): Promise<ModelCheck> {
 	let fallbackReason: string | undefined;
-	if (requested?.trim()) {
+	if (requested?.trim() === AUTO_FAST_MODEL) {
+		const panel = (await current.agent(ctx)).model;
+		const auto = await automaticFastModel(models, panel?.provider);
+		if (auto) return { model: wireModel(auto.provider, auto.id), automatic: true };
+		fallbackReason = "No Haiku model is available for your logins";
+	} else if (requested?.trim()) {
 		const status = await modelStatus(requested);
 		if (!status.problem) return { model: status.model };
 		fallbackReason = status.problem;
