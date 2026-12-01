@@ -118,6 +118,15 @@ export default class PiAgentPlugin extends Plugin {
 			hotkeys: [{ modifiers: ["Mod", "Shift"], key: "l" }],
 			callback: () => this.toggleFocus(),
 		});
+		this.addCommand({
+			id: "new-conversation",
+			name: "New conversation",
+			callback: async () => {
+				await this.activateView();
+				const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_PI)[0]?.view;
+				if (view instanceof PiView) await view.newSession();
+			},
+		});
 		this.addCommand({ id: "mcp-servers", name: "MCP servers", callback: () => this.openMcpServers() });
 		this.settingTab = new PiSettingTab(this.app, this);
 		this.addSettingTab(this.settingTab);

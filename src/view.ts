@@ -1,3 +1,4 @@
+import { matchSlashCommand, type SlashCommandInfo, slashHints } from "./slash";
 import { App, Component, ItemView, Keymap, MarkdownRenderer, Notice, SuggestModal, WorkspaceLeaf, setIcon } from "obsidian";
 import { createPromptEditor, createTextareaInput, type PromptEditorOptions, type PromptInput } from "./editor";
 import { renderWithLinks, resolveLinks } from "./links";
@@ -83,6 +84,7 @@ export class PiView extends ItemView {
 	/** MCP servers whose sign-in prompt was shown, so it's shown once. */
 	private promptedSignIn = new Set<string>();
 	private contextEl!: HTMLElement;
+	private slashHintEl!: HTMLElement;
 	/** True until the current thread has a user message. */
 	private threadEmpty = false;
 	/** User dismissed the context chip for the next message. */
@@ -137,8 +139,9 @@ export class PiView extends ItemView {
 		this.mcpBtn = header.createEl("button", { cls: "pi-mcp-button clickable-icon is-hidden" });
 		setIcon(this.mcpBtn, "plug");
 		this.mcpBtn.onclick = () => this.plugin.openMcpServers();
-		const newBtn = header.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "New session" } });
-		setIcon(newBtn, "square-pen");
+		const newBtn = header.createEl("button", { cls: "pi-new-button clickable-icon", attr: { "aria-label": "New conversation (/new). The current one stays saved." } });
+		setIcon(newBtn.createSpan(), "square-pen");
+		newBtn.createSpan({ text: "New" });
 		newBtn.onclick = () => this.newSession();
 		const restartBtn = header.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Restart Pi" } });
 		setIcon(restartBtn, "rotate-ccw");
@@ -157,6 +160,7 @@ export class PiView extends ItemView {
 		this.register(() => sizeObserver.disconnect());
 
 		const composer = root.createDiv("pi-composer");
+		this.slashHintEl = composer.createDiv("pi-slash-hint is-hidden");
 		this.contextEl = composer.createDiv("pi-context");
 		// Obsidian's own markdown editor: `[[` links, `@` mentions (via the Mentions plugin), live preview and
 		// editor hotkeys. Enter sends; Shift+Enter adds a newline.
@@ -178,6 +182,10 @@ export class PiView extends ItemView {
 			console.error("Pi: couldn't embed Obsidian's editor; using a plain textarea", err);
 			this.input = createTextareaInput(composer, inputOpts);
 		}
+		// Hint the slash commands while the input starts with "/".
+		const updateHint = () => this.updateSlashHint();
+		this.registerDomEvent(this.input.el, "input", updateHint);
+		this.registerDomEvent(this.input.el, "keyup", updateHint);
 		const footer = composer.createDiv("pi-footer");
 		this.statusEl = footer.createDiv("pi-status");
 		this.stopBtn = footer.createEl("button", { text: "Stop", cls: "mod-warning" });
@@ -320,7 +328,8 @@ export class PiView extends ItemView {
 		await this.connect();
 	}
 
-	private async newSession() {
+	/** Start a new conversation, stopping any run; the old one stays in the session store. */
+	async newSession() {
 		try {
 			await this.plugin.ensureRunning();
 			// The host answers with a snapshot of the new conversation.
@@ -364,9 +373,42 @@ export class PiView extends ItemView {
 		this.input?.focus();
 	}
 
+	private updateSlashHint() {
+		const el = this.slashHintEl;
+		const matches = slashHints(this.input.value);
+		el.empty();
+		el.toggleClass("is-hidden", !matches.length);
+		for (const c of matches) {
+			const row = el.createDiv({ cls: "pi-slash-hint-row", attr: { "aria-label": "Click or press Enter" } });
+			row.createSpan({ cls: "pi-slash-hint-name", text: c.names.map((n) => `/${n}`).join(", ") });
+			row.createSpan({ cls: "pi-muted", text: ` ${c.description}` });
+			row.onclick = () => {
+				this.input.value = "";
+				this.updateSlashHint();
+				void this.runSlash(c);
+			};
+		}
+	}
+
+	private async runSlash(c: SlashCommandInfo) {
+		switch (c.id) {
+			case "new":
+				return this.newSession();
+		}
+	}
+
 	private async submit() {
 		const typed = this.input.value.trim();
 		if (!typed) return;
+		// Slash commands run here instead of going to the model.
+		const command = matchSlashCommand(typed);
+		if (command) {
+			this.input.value = "";
+			this.updateSlashHint();
+			await this.runSlash(command);
+			return;
+		}
+		this.slashHintEl.addClass("is-hidden");
 		this.input.value = "";
 		const pending = this.pendingContext();
 		const ctx = this.skipContext ? null : pending;
