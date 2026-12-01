@@ -18,6 +18,7 @@
   margin-bottom: 4px;
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-s);
+  color: var(--text-normal);
   background: var(--background-secondary);
   font-size: var(--font-ui-smaller);
 }
@@ -240,13 +241,15 @@
 .pi-action-badge.is-loading svg { animation: pi-spin 1.2s linear infinite; }
 .pi-action-badge.is-error { background: var(--background-modifier-error); }
 @keyframes pi-spin { to { transform: rotate(360deg); } }
-.cm-tooltip.cm-tooltip:has(> .pi-action-popover) { border: none; background: transparent; }
-.pi-action-popover {
+/* The popover element is itself the .cm-tooltip, and CodeMirror's base theme paints tooltips light (#f5f5f5, it
+   doesn't know Obsidian is dark). Out-specify it and use only theme variables. */
+.cm-editor .cm-tooltip.pi-action-popover {
   width: min(520px, 80vw);
   max-height: 50vh;
   overflow-y: auto;
   padding: 8px;
-  background: var(--background-primary);
+  color: var(--text-normal);
+  background-color: var(--background-primary);
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);
   box-shadow: var(--shadow-s);
@@ -263,6 +266,21 @@
 .pi-action-error { color: var(--text-error); white-space: pre-wrap; }
 .pi-action-warning, .pi-setting-warning { color: var(--color-orange); }
 .pi-action-options { display: flex; flex-direction: column; gap: 6px; }
+.pi-action-popover .pi-muted { color: var(--text-muted); }
+.pi-action-popover button { color: var(--text-normal); background-color: var(--interactive-normal); }
+.pi-action-popover button:hover { background-color: var(--interactive-hover); }
+.pi-action-popover button.clickable-icon { background-color: transparent; box-shadow: none; color: var(--icon-color); }
+.pi-action-popover button.clickable-icon:hover { background-color: var(--background-modifier-hover); color: var(--icon-color-hover); }
+.pi-action-popover .pi-action-option {
+  background-color: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: none;
+}
+.pi-action-popover .pi-action-option:hover,
+.pi-action-popover .pi-action-option:focus-visible {
+  background-color: var(--background-modifier-hover);
+  border-color: var(--interactive-accent);
+}
 .pi-action-option {
   display: block;
   width: 100%;
