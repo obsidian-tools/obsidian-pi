@@ -293,7 +293,6 @@ class PiSettingTab extends PluginSettingTab {
 			{
 				value: s.model,
 				emptyLabel: "pi default",
-				placeholder: "provider/model",
 				onChange: async (v) => {
 					s.model = v;
 					await this.plugin.saveSettings();

@@ -20,7 +20,6 @@ export function displayFastModel(plugin: PiAgentPlugin, containerEl: HTMLElement
 	addModelDropdown(setting, plugin, models, {
 		value: s.fastModel,
 		emptyLabel: "Same as panel",
-		placeholder: "provider/model, or auto",
 		extraOptions: [{ value: AUTO_FAST_MODEL, label: "Automatic (newest Haiku)" }],
 		warningEl: warning,
 		// The fallback check below says the same thing, plus what answers instead.
