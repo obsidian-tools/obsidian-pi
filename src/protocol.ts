@@ -102,7 +102,26 @@ export type HostCommand =
 	| { type: "get_mcp" }
 	/** Answers with `{ authorizationUrl? }`: the page to open, or nothing when stored tokens were enough. */
 	| { type: "mcp_sign_in"; server: string }
-	| { type: "mcp_reconnect"; server: string };
+	| { type: "mcp_reconnect"; server: string }
+	/**
+	 * A one-shot, tool-less model call outside the conversation (selection actions). `model` is "provider/modelId"; when
+	 * it's empty or unusable, the panel's model answers instead. Answers with a OneshotResult.
+	 */
+	| { type: "oneshot"; model?: string; system: string; prompt: string; maxTokens?: number }
+	/** Whether `model` ("provider/modelId") would answer a oneshot, or what falls back. Answers with a ModelCheck. */
+	| { type: "check_model"; model: string };
+
+/** Which model a oneshot uses. */
+export interface ModelCheck {
+	/** The model that will answer, if any. */
+	model?: WireModel;
+	/** Why the requested model isn't used (the panel's model answers instead). */
+	fallbackReason?: string;
+}
+
+export interface OneshotResult extends ModelCheck {
+	text: string;
+}
 
 export type HostEvent =
 	/** The panel's conversation changed (startup, new session): render this instead of what's shown. */

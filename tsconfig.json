@@ -8,6 +8,8 @@
     "noImplicitAny": true,
     "skipLibCheck": true,
     "isolatedModules": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
     "types": ["node"]
   },
   "include": ["src/**/*.ts"]

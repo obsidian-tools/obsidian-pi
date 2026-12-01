@@ -203,3 +203,66 @@
 /* Keep the note's selection visible while typing in the Pi input. */
 .pi-inactive-selection { background-color: var(--text-selection); }
 ::highlight(pi-selection) { background-color: var(--text-selection); }
+
+/* ---- selection actions ---- */
+.pi-action-range.is-loading { background: color-mix(in srgb, var(--text-accent) 8%, transparent); }
+.pi-action-range.is-ready { background: color-mix(in srgb, var(--text-accent) 14%, transparent); }
+.pi-action-range.is-error { text-decoration: underline wavy var(--text-error); }
+.pi-action-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 2px;
+  padding: 0 4px;
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-on-accent);
+  background: var(--interactive-accent);
+  cursor: pointer;
+  vertical-align: middle;
+  line-height: 1.4;
+}
+.pi-action-badge svg { width: 12px; height: 12px; }
+.pi-action-badge.is-loading { background: var(--background-modifier-hover); color: var(--text-muted); }
+.pi-action-badge.is-loading svg { animation: pi-spin 1.2s linear infinite; }
+.pi-action-badge.is-error { background: var(--background-modifier-error); }
+@keyframes pi-spin { to { transform: rotate(360deg); } }
+.cm-tooltip.cm-tooltip:has(> .pi-action-popover) { border: none; background: transparent; }
+.pi-action-popover {
+  width: min(520px, 80vw);
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 8px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  box-shadow: var(--shadow-s);
+  font-size: var(--font-ui-small);
+}
+.pi-action-head, .pi-action-foot { display: flex; align-items: center; gap: 8px; }
+.pi-action-head { margin-bottom: 6px; }
+.pi-action-title { font-weight: var(--font-semibold); }
+.pi-action-close { margin-left: auto; }
+.pi-action-foot { margin-top: 8px; }
+.pi-action-foot .pi-spacer { flex: 1; }
+.pi-action-model.is-fallback { color: var(--color-orange); }
+.pi-action-loading { color: var(--text-muted); }
+.pi-action-error { color: var(--text-error); white-space: pre-wrap; }
+.pi-action-warning, .pi-setting-warning { color: var(--color-orange); }
+.pi-action-options { display: flex; flex-direction: column; gap: 6px; }
+.pi-action-option {
+  display: block;
+  width: 100%;
+  height: auto;
+  padding: 6px 8px;
+  text-align: left;
+  white-space: pre-wrap;
+  font-weight: normal;
+  line-height: var(--line-height-normal);
+}
+.pi-action-setting { border-top: 1px solid var(--background-modifier-border); padding-bottom: 8px; }
+.pi-action-setting .setting-item { border-top: none; padding-bottom: 4px; }
+.pi-action-setting .setting-item-info { display: none; }
+.pi-action-setting .setting-item-control { justify-content: flex-start; }
+.pi-action-prompt { width: 100%; resize: vertical; font-family: inherit; }
+.pi-actions-errors { color: var(--text-error); padding: 8px 0; }

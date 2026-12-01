@@ -8,6 +8,7 @@ const PREAMBLE = `You are Pi, an assistant working inside the user's Obsidian va
 - Use the read, write, edit and bash tools to look at and change notes. Prefer edit for targeted changes to existing notes, and read a note before editing it.
 - Notes link to each other with [[wikilinks]] (the note name without .md). When you mention a note in your reply, write it as a [[wikilink]] so the user can click it.
 - A user message may start with an <obsidian_context> block: the note open in the active pane, any highlighted text, and the files the user's [[links]] point to. Use it to understand what "this", "here" or "the selection" refer to.
+- The user's selection actions (the editor's Pi menu: select text, pick an action, get a rewrite) live in .pi/selection-actions.md: each "## Name" heading is an action and the text under it is its prompt; an optional first line "output: alternatives N" returns N options instead of one replacement ("output: replace"). Edit that file when the user asks to add, change or remove an action.
 - Keep replies concise; they are shown in a narrow sidebar and rendered as markdown.`;
 
 function readIfExists(path: string): string | undefined {

@@ -1,15 +1,22 @@
 import { createHash } from "crypto";
-import { App, FileSystemAdapter, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
+import { App, FileSystemAdapter, Notice, Plugin, PluginSettingTab, Setting, normalizePath } from "obsidian";
+import { DEFAULT_FAST_MODEL } from "./actions";
+import { ActionStore } from "./action-store";
+import { displayActionSettings, displayFastModel } from "./actions-settings";
 import { homedir } from "os";
 import { basename, join } from "path";
 import { ContextTracker, inactiveSelection } from "./context";
 import { PiHistoryBridge } from "./history";
 import { McpModal } from "./mcp";
-import type { McpStatus } from "./protocol";
+import type { McpStatus, ModelCheck } from "./protocol";
 import { PiRpc, type PiRpcOptions } from "./rpc";
+import { SelectionActions } from "./selection";
 import { PiView, VIEW_TYPE_PI } from "./view";
 
-interface PiAgentSettings {
+/** Tools that can change .pi/selection-actions.md; when one finishes the store checks the file's mtime. */
+const WRITING_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
+
+export interface PiAgentSettings {
 	nodePath: string;
 	/** "provider/modelId" for new conversations; empty = pi's default model. */
 	model: string;
@@ -18,6 +25,8 @@ interface PiAgentSettings {
 	contextMode: "new-thread" | "every-message" | "off";
 	/** MCP servers from pi's mcp.json the panel doesn't connect. */
 	disabledMcpServers: string[];
+	/** "provider/modelId" for one-shot calls (selection actions); falls back to the panel's model. */
+	fastModel: string;
 }
 
 const DEFAULT_SETTINGS: PiAgentSettings = {
@@ -27,6 +36,7 @@ const DEFAULT_SETTINGS: PiAgentSettings = {
 	continueSession: true,
 	contextMode: "new-thread",
 	disabledMcpServers: [],
+	fastModel: DEFAULT_FAST_MODEL,
 };
 
 export default class PiAgentPlugin extends Plugin {
@@ -35,6 +45,11 @@ export default class PiAgentPlugin extends Plugin {
 	context!: ContextTracker;
 	/** The MCP servers' latest status, from the host. */
 	mcpStatus: McpStatus | null = null;
+	actions!: ActionStore;
+	selection!: SelectionActions;
+	/** Which model the last one-shot call (or settings check) used, for the settings warning. */
+	fastModelCheck: ModelCheck | null = null;
+	private settingTab!: PiSettingTab;
 
 	async onload() {
 		await this.loadSettings();
@@ -46,6 +61,48 @@ export default class PiAgentPlugin extends Plugin {
 			if (e.type === "mcp") this.mcpStatus = e.status;
 		});
 		this.rpc.onExit(() => history.endAll());
+
+		// Selection actions: the store in .pi/selection-actions.md, re-read when Pi may have changed it.
+		this.actions = new ActionStore(this.app, normalizePath(`${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/action-revisions.json`));
+		this.selection = new SelectionActions(this);
+		this.registerEditorExtension(this.selection.extension);
+		const toolNames = new Map<string, string>();
+		this.rpc.onEvent((e) => {
+			if (e.type === "tool_start") toolNames.set(e.toolCallId, e.toolName);
+			else if (e.type === "tool_end") {
+				const name = toolNames.get(e.toolCallId);
+				toolNames.delete(e.toolCallId);
+				if (name && WRITING_TOOLS.has(name)) void this.actions.check("pi");
+			}
+		});
+		this.register(
+			this.actions.onChange((source) => {
+				this.selection.registerCommands();
+				// Settings changes are already on screen; re-render for changes made elsewhere.
+				if (source !== "you") this.settingTab?.refreshActions();
+			}),
+		);
+		this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor, info) => this.selection.onEditorMenu(menu, editor, info)));
+		this.addCommand({
+			id: "run-action",
+			name: "Run selection action…",
+			editorCheckCallback: (checking, editor, info) => {
+				if (!editor.somethingSelected()) return false;
+				if (!checking) void this.selection.pick(editor, info);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "reload-actions",
+			name: "Reload selection actions",
+			callback: async () => {
+				await this.actions.check("outside", true);
+				const n = this.actions.actions.length;
+				if (this.actions.errors.length) new Notice(`Pi: ${this.actions.path} has errors (see settings); kept the ${n} actions that last loaded.`);
+				else new Notice(`Pi: loaded ${n} selection action${n === 1 ? "" : "s"}.`);
+			},
+		});
+		this.app.workspace.onLayoutReady(() => void this.actions.check("outside"));
 		this.context = this.addChild(new ContextTracker(this.app));
 		this.registerEditorExtension(inactiveSelection);
 
@@ -61,7 +118,8 @@ export default class PiAgentPlugin extends Plugin {
 			callback: () => this.toggleFocus(),
 		});
 		this.addCommand({ id: "mcp-servers", name: "MCP servers", callback: () => this.openMcpServers() });
-		this.addSettingTab(new PiSettingTab(this.app, this));
+		this.settingTab = new PiSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		// Make sure the panel lives in the right sidebar without stealing focus.
 		this.app.workspace.onLayoutReady(async () => {
@@ -118,6 +176,14 @@ export default class PiAgentPlugin extends Plugin {
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_PI)) {
 			if (leaf.view instanceof PiView) await leaf.view.reconnect();
 		}
+	}
+
+	/** Open this plugin's settings tab. */
+	openSettings() {
+		// SAFETY: app.setting is undocumented but stable; optional-chained.
+		const setting = (this.app as unknown as { setting?: { open(): void; openTabById(id: string): void } }).setting;
+		setting?.open();
+		setting?.openTabById(this.manifest.id);
 	}
 
 	/** The MCP servers picker, with fresh status from the host. */
@@ -179,8 +245,15 @@ export default class PiAgentPlugin extends Plugin {
 }
 
 class PiSettingTab extends PluginSettingTab {
+	private actionsEl: HTMLElement | null = null;
+
 	constructor(app: App, private plugin: PiAgentPlugin) {
 		super(app, plugin);
+	}
+
+	/** Re-render the selection-actions section if the tab is showing. */
+	refreshActions() {
+		if (this.actionsEl?.isConnected) displayActionSettings(this.plugin, this.actionsEl);
 	}
 
 	display() {
@@ -246,6 +319,12 @@ class PiSettingTab extends PluginSettingTab {
 			);
 
 		this.displayMcp(containerEl);
+
+		displayFastModel(this.plugin, containerEl);
+		this.actionsEl = containerEl.createDiv("pi-actions-settings");
+		displayActionSettings(this.plugin, this.actionsEl);
+		// Pick up changes made elsewhere since it was last shown.
+		void this.plugin.actions.check("outside");
 
 		new Setting(containerEl)
 			.setName("Apply")

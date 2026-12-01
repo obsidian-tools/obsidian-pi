@@ -39,6 +39,12 @@ For example, Linear:
 
 Not supported yet: MCP resources and prompts, `"auth": { "provider" }` entries, and pasting a redirect URL when the browser can't reach the loopback callback.
 
+## Selection actions
+
+Select text in a note, then right-click → **Pi** and pick an action, or run **Pi Agent: Run selection action…** (each action also has its own command, so you can give it a hotkey). The fast model rewrites the passage in a one-shot call with no tools that stays out of the chat. While it runs you can keep writing: a badge marks the passage, and its popover shows the result (or several options to pick from). Picking one replaces the passage in a single, undoable edit.
+
+The actions live in `.pi/selection-actions.md` in your vault (a dot-folder, so it's hidden from the file explorer). Each `## Name` heading is an action and the text under it is its prompt. An optional first line, `output: alternatives 3`, returns three options instead of one replacement. The file starts with Alternatives, Shorten and Tighten. Edit it in settings, by hand, or ask Pi ("add an action that turns this into bullet points"). The plugin re-reads it after Pi's write/edit/bash tool calls, when settings or the menu opens, and on **Reload selection actions**. Settings keeps the last 10 versions under **Restore previous version…** (stored in `.obsidian/plugins/pi-agent/action-revisions.json`).
+
 ## Requirements
 
 - Obsidian desktop (the plugin is desktop-only).
@@ -60,6 +66,8 @@ Not in the community plugin directory yet. To install manually:
 - **Continue last session**: reopen the previous conversation when the panel starts.
 - **Workspace context**: send the active note and selection with a new thread, with every message, or never.
 - **MCP servers**: turn individual servers off for the panel only.
+- **Fast model**: `provider/model` for selection actions (default `anthropic/claude-haiku-5-5`). If it's unknown, has no login, or fails, actions use the panel's model and settings shows a warning.
+- **Selection actions**: edit, add, delete and reorder actions, and restore earlier versions.
 
 ## Develop
 
@@ -67,6 +75,7 @@ Not in the community plugin directory yet. To install manually:
 npm install
 npm run dev     # watch build (main.js and host.mjs)
 npm run build   # typecheck + production build
+npm test        # unit tests (node --test)
 ```
 
 Symlink this folder into `<vault>/.obsidian/plugins/pi-agent` and enable **Pi Agent** under Community plugins. Both `main.js` and `host.mjs` must be in the plugin folder.

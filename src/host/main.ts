@@ -31,7 +31,19 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { OBSIDIAN_USER_ENTRY, type HostCommand, type HostConfig, type HostEvent, type HostState, type Snapshot, type WireEntry, type WireLive, type WireModel } from "../protocol";
+import {
+	OBSIDIAN_USER_ENTRY,
+	type HostCommand,
+	type HostConfig,
+	type HostEvent,
+	type HostState,
+	type ModelCheck,
+	type OneshotResult,
+	type Snapshot,
+	type WireEntry,
+	type WireLive,
+	type WireModel,
+} from "../protocol";
 import { AuthJsonStore } from "./auth";
 import { McpManager } from "./mcp";
 import { createVaultExtension } from "./prompt";
@@ -245,6 +257,71 @@ async function openCurrent(): Promise<Conversation> {
 	return newConversation(await defaultAgent());
 }
 
+// ---- one-shot calls (selection actions) -------------------------------------------
+
+/**
+ * The model a oneshot uses: `requested` ("provider/modelId") if it exists and its provider has a login, else the panel's
+ * model, with the reason.
+ */
+async function oneshotModel(requested: string | undefined): Promise<ModelCheck> {
+	let fallbackReason: string | undefined;
+	const want = requested?.trim();
+	if (want) {
+		const slash = want.indexOf("/");
+		const provider = slash > 0 ? want.slice(0, slash) : "";
+		const id = slash > 0 ? want.slice(slash + 1) : "";
+		if (!provider || !id) fallbackReason = `"${want}" isn't in provider/model form`;
+		else if (!models.getModel(provider, id)) fallbackReason = `Unknown model ${want}`;
+		else if (!(await models.checkAuth(provider).catch(() => undefined))) fallbackReason = `No login for ${provider} (run pi /login)`;
+		else return { model: wireModel(provider, id) };
+	} else fallbackReason = "No fast model set";
+	const agent = await current.agent(ctx);
+	return { model: agent.model ? wireModel(agent.model.provider, agent.model.modelId) : undefined, fallbackReason };
+}
+
+/** The first line of a provider error, without the request details and stack pi-ai appends. */
+function shortError(err: unknown): string {
+	const msg = err instanceof Error ? err.message : String(err);
+	return msg.split(/; details=|\n/)[0];
+}
+
+async function oneshot(cmd: Extract<HostCommand, { type: "oneshot" }>): Promise<OneshotResult> {
+	const check = await oneshotModel(cmd.model);
+	if (!check.model) throw new Error(`${check.fallbackReason ?? "No model"}, and the panel has no model either`);
+	try {
+		return { ...check, text: await oneshotCall(check.model, cmd) };
+	} catch (err) {
+		// The fast model looked usable but failed (an expired login, say): the panel's model gets one try.
+		const panel = (await current.agent(ctx)).model;
+		const same = !panel || (panel.provider === check.model.provider && panel.modelId === check.model.id);
+		if (check.fallbackReason || same) throw new Error(shortError(err));
+		const fallback: ModelCheck = { model: wireModel(panel.provider, panel.modelId), fallbackReason: `${check.model.provider}/${check.model.id} failed: ${shortError(err)}` };
+		try {
+			return { ...fallback, text: await oneshotCall(fallback.model!, cmd) };
+		} catch (err2) {
+			throw new Error(`${fallback.fallbackReason}; the panel's model failed too: ${shortError(err2)}`);
+		}
+	}
+}
+
+async function oneshotCall(wire: WireModel, cmd: Extract<HostCommand, { type: "oneshot" }>): Promise<string> {
+	const model = models.getModel(wire.provider, wire.id);
+	if (!model) throw new Error(`Unknown model ${wire.provider}/${wire.id}`);
+	const signal = AbortSignal.timeout(120_000);
+	const reply = await models.completeSimple(
+		model,
+		{ systemPrompt: cmd.system, messages: [{ role: "user", content: cmd.prompt, timestamp: Date.now() }] },
+		{ maxTokens: cmd.maxTokens ?? 4096, signal },
+	);
+	if (reply.stopReason === "error" || reply.stopReason === "aborted") throw new Error(reply.errorMessage ?? `The model stopped (${reply.stopReason})`);
+	const text = reply.content
+		.map((c) => (c.type === "text" ? c.text : ""))
+		.join("")
+		.trim();
+	if (!text) throw new Error("The model returned nothing");
+	return text;
+}
+
 async function isBusy(): Promise<boolean> {
 	return !!(await harness.snapshot(LiveDoc, current.id, ctx))?.run;
 }
@@ -303,6 +380,10 @@ async function handle(cmd: HostCommand): Promise<unknown> {
 		case "mcp_reconnect":
 			await mcp.reconnect(cmd.server);
 			return null;
+		case "oneshot":
+			return oneshot(cmd);
+		case "check_model":
+			return oneshotModel(cmd.model);
 	}
 }
 
@@ -323,7 +404,10 @@ function dispatch(id: string, cmd: HostCommand) {
 		cmd.type === "get_models" ||
 		cmd.type === "get_mcp" ||
 		cmd.type === "mcp_sign_in" ||
-		cmd.type === "mcp_reconnect"
+		cmd.type === "mcp_reconnect" ||
+		// Outside the conversation, so they don't wait behind it (and several can run at once).
+		cmd.type === "oneshot" ||
+		cmd.type === "check_model"
 	)
 		void run();
 	else queue = queue.then(run);
