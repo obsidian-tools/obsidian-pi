@@ -7,6 +7,7 @@
  * keeps the run and its badge; clicking the badge reopens it. Picking an option replaces the passage in one editor
  * transaction, so a single undo reverts it.
  */
+import { isolateHistory } from "@codemirror/commands";
 import { Prec, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, keymap, showTooltip, type Tooltip, WidgetType } from "@codemirror/view";
 import { type Editor, type MarkdownFileInfo, type MarkdownView, type Menu, type MenuItem, Notice, SuggestModal, setIcon } from "obsidian";
@@ -270,7 +271,8 @@ export class SelectionActions {
 			changes: { from: run.from, to: run.to, insert: text },
 			selection: { anchor: run.from, head: run.from + text.length },
 			effects: [removeRun.of(id)],
-			annotations: history,
+			// Its own undo step: never merged with typing just before or after it.
+			annotations: [...history, isolateHistory.of("full")],
 			userEvent: "input.pi-action",
 			scrollIntoView: true,
 		});
