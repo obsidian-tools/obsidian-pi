@@ -1,3 +1,4 @@
+import { Annotation } from "@codemirror/state";
 import type { App } from "obsidian";
 import { homedir } from "os";
 import { isAbsolute, relative, resolve, sep } from "path";
@@ -22,6 +23,8 @@ interface HistoryEdit {
 interface HistoryAuthor {
 	readonly id: string;
 	beginEdit(paths: string[] | null, meta?: HistoryEditMeta): HistoryEdit;
+	/** A CodeMirror annotation crediting an editor transaction to this author. Newer versions only. */
+	editorAnnotation?(meta?: HistoryEditMeta): unknown;
 }
 interface AutomergeHistoryApi {
 	readonly apiVersion: 1;
@@ -49,7 +52,7 @@ function textOf(content: unknown): string {
 		.join("\n");
 }
 
-function summarize(prompt: string, max = 160): string {
+export function summarize(prompt: string, max = 160): string {
 	const oneLine = prompt.replace(/\s+/g, " ").trim();
 	return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
 }
@@ -119,6 +122,22 @@ export class PiHistoryBridge {
 				void edit.end().catch((err) => console.warn("[pi-agent] couldn't record edit in history", err));
 				break;
 			}
+		}
+	}
+
+	/**
+	 * For an edit Pi makes in the editor (applying a selection action, inserting a completion): annotations to add to
+	 * the CodeMirror transaction so history records it as Pi's, with `meta` as its label and context. Empty if
+	 * Automerge History isn't installed, enabled or new enough, in which case the edit is recorded as the user's.
+	 */
+	editorAnnotations(meta: HistoryEditMeta): Annotation<unknown>[] {
+		try {
+			const credit = this.author()?.editorAnnotation?.(meta);
+			// Both plugins share Obsidian's @codemirror/state, so a real annotation passes this check.
+			return credit instanceof Annotation ? [credit as Annotation<unknown>] : [];
+		} catch (err) {
+			console.warn("[pi-agent] couldn't credit an editor edit in history", err);
+			return [];
 		}
 	}
 

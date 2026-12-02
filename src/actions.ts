@@ -244,3 +244,14 @@ export function parseActionResults(reply: string, action: SelectionAction, selec
 	const unique = [...new Set(options)];
 	return unique.map((t) => rewrap(t, selection));
 }
+
+/** One line, at most `max` characters. */
+function oneLine(s: string, max: number): string {
+	const flat = s.replace(/\s+/g, " ").trim();
+	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** Context for the history entry of an applied action: the passage before and after, shortened. */
+export function describeApply(original: string, replacement: string, max = 60): string {
+	return `“${oneLine(original, max)}” → “${oneLine(replacement, max)}”`;
+}

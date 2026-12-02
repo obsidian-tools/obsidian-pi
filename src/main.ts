@@ -48,6 +48,8 @@ export default class PiAgentPlugin extends Plugin {
 	mcpStatus: McpStatus | null = null;
 	actions!: ActionStore;
 	selection!: SelectionActions;
+	/** Records Pi's edits in Automerge History (if installed) under Pi's own author. */
+	history!: PiHistoryBridge;
 	/** Which model the last one-shot call (or settings check) used, for the settings warning. */
 	fastModelCheck: ModelCheck | null = null;
 	private settingTab!: PiSettingTab;
@@ -56,7 +58,7 @@ export default class PiAgentPlugin extends Plugin {
 		await this.loadSettings();
 		this.rpc = new PiRpc(this.rpcOptions());
 		// Record Pi's edits in Automerge History (if installed) under Pi's own author.
-		const history = new PiHistoryBridge(this.app, () => this.vaultPath());
+		const history = (this.history = new PiHistoryBridge(this.app, () => this.vaultPath()));
 		this.rpc.onEvent((e) => history.handle(e));
 		this.rpc.onEvent((e) => {
 			if (e.type === "mcp") this.mcpStatus = e.status;

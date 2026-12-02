@@ -10,7 +10,7 @@
 import { Prec, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, keymap, showTooltip, type Tooltip, WidgetType } from "@codemirror/view";
 import { type Editor, type MarkdownFileInfo, type MarkdownView, type Menu, type MenuItem, Notice, SuggestModal, setIcon } from "obsidian";
-import { actionSlug, buildActionRequest, formatOutput, parseActionResults, type SelectionAction } from "./actions";
+import { actionSlug, buildActionRequest, describeApply, formatOutput, parseActionResults, type SelectionAction } from "./actions";
 import type PiAgentPlugin from "./main";
 import type { OneshotResult } from "./protocol";
 
@@ -264,12 +264,13 @@ export class SelectionActions {
 	private apply(view: EditorView, id: number, text: string) {
 		const run = this.runOf(view, id);
 		if (!run) return;
-		// TODO(automerge-history): credit this to Pi. Editor transactions are recorded as the user today; the planned
-		// convention is a `userEvent: "author.<authorId>"` annotation (see the v3 proposal, F6).
+		// Credit the edit to Pi in Automerge History (if installed): "Pi · <action>", with what changed as context.
+		const history = this.plugin.history.editorAnnotations({ label: run.action, context: describeApply(run.original, text) });
 		view.dispatch({
 			changes: { from: run.from, to: run.to, insert: text },
 			selection: { anchor: run.from, head: run.from + text.length },
 			effects: [removeRun.of(id)],
+			annotations: history,
 			userEvent: "input.pi-action",
 			scrollIntoView: true,
 		});

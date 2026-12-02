@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { actionSlug, buildActionRequest, DEFAULT_ACTIONS_TEXT, parseActionResults, parseActions, serializeActions, type SelectionAction } from "./actions.ts";
+import { actionSlug, buildActionRequest, DEFAULT_ACTIONS_TEXT, describeApply, parseActionResults, parseActions, serializeActions, type SelectionAction } from "./actions.ts";
 
 test("parses the seeded defaults", () => {
 	const r = parseActions(DEFAULT_ACTIONS_TEXT);
@@ -78,4 +78,9 @@ test("parses options and keeps the selection's surrounding whitespace", () => {
 	assert.deepEqual(parseActionResults("```\nshort\n```", rep, "  long  "), ["  short  "]);
 	assert.deepEqual(parseActionResults("<passage>short</passage>", rep, "long"), ["short"]);
 	assert.deepEqual(parseActionResults("   ", rep, "long"), []);
+});
+
+test("describes an applied action for history: before → after, one line each, clipped", () => {
+	assert.equal(describeApply("a  long\npassage", "short"), "“a long passage” → “short”");
+	assert.equal(describeApply("x".repeat(100), "y", 10), `“${"x".repeat(9)}…” → “y”`);
 });
